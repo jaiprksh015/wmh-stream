@@ -2,30 +2,26 @@
 set -euo pipefail
 
 # World Mysteries Hindi (@worldmysterieshindi)
-# Zero-OAuth Stream Key 24/7 Rotator (No 2D Chess, No API quota limits!)
+# Zero-OAuth, Zero-Bot-Check 24/7 Live Broadcaster (Reads MP4s straight from GitHub Releases!)
 #
-# Uses:
+# Env vars:
 #   YOUTUBE_STREAM_KEY   (required) — Stream Key from YouTube Studio -> Go Live
-#   MAX_RUNTIME_MINUTES  (optional) — Stop cleanly after N minutes (default 0 = unlimited)
-#
-# How it works smoothly with ZERO drops between videos:
-# 1. Downloads all public videos from @worldmysterieshindi + unlisted URLs in extra_urls.txt.
-# 2. Normalizes each video once to uniform 720p30 H.264/AAC (so concat never desyncs/drops).
-# 3. Shuffles into playlist.txt and pushes ONE continuous gapless RTMP stream to YouTube.
+#   GITHUB_REPOSITORY    (required) — e.g. jaiprksh015/wmh-stream
+#   RELEASE_TAG          (optional) — default: videos-v1
+#   MAX_RUNTIME_MINUTES  (optional) — stop cleanly after N minutes (default 0 = unlimited)
 
-CHANNEL_URL="https://www.youtube.com/@worldmysterieshindi/videos"
-EXTRA_URLS_FILE="extra_urls.txt"
 RAW_DIR="videos_raw"
 NORM_DIR="videos_norm"
 PLAYLIST_FILE="playlist.txt"
 
+RELEASE_TAG="${RELEASE_TAG:-videos-v1}"
 MAX_RUNTIME_MINUTES="${MAX_RUNTIME_MINUTES:-0}"
-WIDTH=1280
-HEIGHT=720
+WIDTH=1920
+HEIGHT=1080
 FPS=30
-VIDEO_BITRATE="2500k"
-MAXRATE="2500k"
-BUFSIZE="5000k"
+VIDEO_BITRATE="4500k"
+MAXRATE="4500k"
+BUFSIZE="9000k"
 AUDIO_BITRATE="128k"
 
 if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
@@ -33,45 +29,60 @@ if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
   exit 1
 fi
 
-RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
-
-if command -v yt-dlp >/dev/null 2>&1; then
-  YTDLP=(yt-dlp)
-else
-  YTDLP=(python3 -m yt_dlp)
+if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
+  echo "ERROR: GITHUB_REPOSITORY set nahi hai." >&2
+  exit 1
 fi
+
+RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
 
 mkdir -p "$RAW_DIR" "$NORM_DIR"
 
-echo "[1/3] Downloading public channel videos from ${CHANNEL_URL} ..."
-"${YTDLP[@]}" \
-  -f "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]" \
-  --merge-output-format mp4 \
-  --no-overwrites \
-  --ignore-errors \
-  -o "${RAW_DIR}/%(id)s.%(ext)s" \
-  "$CHANNEL_URL" || true
+echo "[1/3] Fetching video list from GitHub Release '${RELEASE_TAG}' in ${GITHUB_REPOSITORY} ..."
+API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
 
-if [[ -f "$EXTRA_URLS_FILE" ]]; then
-  echo "[1b/3] Downloading extra/unlisted URLs from ${EXTRA_URLS_FILE} ..."
-  while IFS= read -r raw || [[ -n "$raw" ]]; do
-    url="$(echo "$raw" | tr -d '\r' | xargs)"
-    [[ -z "$url" || "$url" == \#* ]] && continue
-    "${YTDLP[@]}" \
-      -f "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]" \
-      --merge-output-format mp4 \
-      --no-overwrites \
-      --ignore-errors \
-      -o "${RAW_DIR}/extra_%(id)s.%(ext)s" \
-      "$url" || true
-  done < "$EXTRA_URLS_FILE"
+# Fetch all .mp4 / .mov / .mkv asset download URLs from the release
+mapfile -t ASSETS < <(
+  curl -sfSL \
+    -H "Accept: application/vnd.github+json" \
+    ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
+    "$API_URL" |
+  python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for a in data.get("assets", []):
+    name = a.get("name", "")
+    url = a.get("browser_download_url", "")
+    if name.lower().endswith((".mp4", ".mov", ".mkv")) and url:
+        print(f"{name}\t{url}")
+'
+)
+
+if [[ ${#ASSETS[@]} -eq 0 ]]; then
+  echo "ERROR: Release '${RELEASE_TAG}' mein koi .mp4 video file nahi mili." >&2
+  echo "Go to: https://github.com/${GITHUB_REPOSITORY}/releases/new (tag: ${RELEASE_TAG}) aur apni MP4 videos upload karein." >&2
+  exit 1
 fi
 
-echo "[2/3] Normalizing videos to uniform 720p30 H.264/AAC for gapless streaming ..."
+echo "Found ${#ASSETS[@]} video(s) in release '${RELEASE_TAG}'."
+for entry in "${ASSETS[@]}"; do
+  name="${entry%%$'\t'*}"
+  url="${entry#*$'\t'}"
+  out="${RAW_DIR}/${name}"
+  if [[ -s "$out" ]]; then
+    continue
+  fi
+  echo "  Downloading: ${name} ..."
+  curl -sfSL -L "$url" -o "$out"
+done
+
+echo "[2/3] Normalizing videos to uniform 1080p30 Full HD H.264/AAC for gapless streaming ..."
 shopt -s nullglob
-for src in "$RAW_DIR"/*.mp4; do
+for src in "$RAW_DIR"/*; do
+  [[ -f "$src" ]] || continue
   base="$(basename "$src")"
-  dst="${NORM_DIR}/${base}"
+  stem="${base%.*}"
+  dst="${NORM_DIR}/${stem}.mp4"
   if [[ -s "$dst" ]]; then
     continue
   fi
@@ -86,7 +97,6 @@ for src in "$RAW_DIR"/*.mp4; do
     "$dst" || rm -f "$dst"
 done
 
-# Build shuffled playlist (repeats infinitely for gapless 24/7 playback)
 mapfile -t norm_files < <(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | shuf)
 if [[ ${#norm_files[@]} -eq 0 ]]; then
   echo "ERROR: ${NORM_DIR}/ mein koi video ready nahi hui." >&2
@@ -94,7 +104,6 @@ if [[ ${#norm_files[@]} -eq 0 ]]; then
 fi
 
 : > "$PLAYLIST_FILE"
-# Repeat shuffled order multiple times for clean variety inside a single run
 for round in 1 2 3 4 5; do
   while IFS= read -r f; do
     esc="${f//\'/\'\\\'\'}"
@@ -102,7 +111,7 @@ for round in 1 2 3 4 5; do
   done < <(printf '%s\n' "${norm_files[@]}" | shuf)
 done
 
-echo "[3/3] Starting gapless YouTube Live stream (${#norm_files[@]} unique videos, max runtime: ${MAX_RUNTIME_MINUTES}m) ..."
+echo "[3/3] Starting gapless 24/7 YouTube Live stream (${#norm_files[@]} unique videos, max runtime: ${MAX_RUNTIME_MINUTES}m) ..."
 FFMPEG_CMD=(
   ffmpeg -nostdin -re -stream_loop -1 -f concat -safe 0 -i "$PLAYLIST_FILE"
   -c copy -flvflags no_duration_filesize
