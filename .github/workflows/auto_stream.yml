@@ -9,6 +9,9 @@ concurrency:
   group: wmh-live-stream
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   stream-slot:
     runs-on: ubuntu-latest
@@ -44,4 +47,7 @@ jobs:
           printf '%s' "$YT_TOKEN_JSON" > token.json
 
       - name: Run per-video live stream rotator
+        env:
+          MAX_RUNTIME_MINUTES: "310"
+          UPLOAD_THUMBNAILS: "true"
         run: python auto_live_streamer.py
