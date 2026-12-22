@@ -19,9 +19,9 @@ MAX_RUNTIME_MINUTES="${MAX_RUNTIME_MINUTES:-0}"
 WIDTH=1920
 HEIGHT=1080
 FPS=30
-VIDEO_BITRATE="4500k"
-MAXRATE="4500k"
-BUFSIZE="9000k"
+VIDEO_BITRATE="3200k"
+MAXRATE="3200k"
+BUFSIZE="6400k"
 AUDIO_BITRATE="128k"
 
 if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
@@ -94,7 +94,7 @@ for src in "$RAW_DIR"/*; do
     -b:v "$VIDEO_BITRATE" -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
     -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 -ac 2 \
     -movflags +faststart \
-    "$dst" || rm -f "$dst"
+    "$dst" && rm -f "$src" || rm -f "$dst"
 done
 
 mapfile -t norm_files < <(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | shuf)
