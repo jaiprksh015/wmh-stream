@@ -26,10 +26,18 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg
+      - name: Install FFmpeg (fast static build)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            echo "Downloading static FFmpeg from GitHub (fast)..."
+            curl -fSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg.tar.xz
+            mkdir -p /tmp/ffmpeg_bin
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg_bin --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+            chmod +x /tmp/ffmpeg_bin/ffmpeg /tmp/ffmpeg_bin/ffprobe
+            echo "/tmp/ffmpeg_bin" >> "$GITHUB_PATH"
+            rm -f /tmp/ffmpeg.tar.xz
+          fi
+          /tmp/ffmpeg_bin/ffmpeg -version 2>/dev/null | head -n 1 || ffmpeg -version | head -n 1
 
       - name: Run gapless 24/7 Stream Key broadcaster
         env:
