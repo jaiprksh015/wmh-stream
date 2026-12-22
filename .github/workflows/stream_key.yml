@@ -26,15 +26,17 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg and yt-dlp
+      - name: Install FFmpeg
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          pip install -U yt-dlp
 
       - name: Run gapless 24/7 Stream Key broadcaster
         env:
           YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: "videos-v1"
           MAX_RUNTIME_MINUTES: "300"
         run: |
           if [ -z "$YOUTUBE_STREAM_KEY" ]; then
