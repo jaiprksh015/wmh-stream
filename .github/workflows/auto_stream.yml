@@ -1,0 +1,47 @@
+name: WMH Auto Live Stream (24/7 Quota-Safe Slots)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0,6,12,18 * * *"
+
+concurrency:
+  group: wmh-live-stream
+  cancel-in-progress: false
+
+jobs:
+  stream-slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore YouTube OAuth credentials from GitHub Secrets
+        env:
+          YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
+          YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
+        run: |
+          if [ -z "$YT_CLIENT_SECRET_JSON" ] || [ -z "$YT_TOKEN_JSON" ]; then
+            echo "ERROR: Add YT_CLIENT_SECRET_JSON and YT_TOKEN_JSON in Settings -> Secrets -> Actions."
+            exit 1
+          fi
+          printf '%s' "$YT_CLIENT_SECRET_JSON" > client_secret.json
+          printf '%s' "$YT_TOKEN_JSON" > token.json
+
+      - name: Run per-video live stream rotator
+        run: python auto_live_streamer.py
