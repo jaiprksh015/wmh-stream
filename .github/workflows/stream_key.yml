@@ -1,0 +1,46 @@
+name: WMH Live Stream (No-OAuth Stream Key 24/7)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0,6,12,18 * * *"
+
+concurrency:
+  group: wmh-live-stream
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  live-stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and yt-dlp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -U yt-dlp
+
+      - name: Run gapless 24/7 Stream Key broadcaster
+        env:
+          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+          MAX_RUNTIME_MINUTES: "300"
+        run: |
+          if [ -z "$YOUTUBE_STREAM_KEY" ]; then
+            echo "ERROR: Add YOUTUBE_STREAM_KEY in Settings -> Secrets -> Actions."
+            exit 1
+          fi
+          sed -i 's/\r$//' stream_wmh.sh
+          chmod +x stream_wmh.sh
+          ./stream_wmh.sh
