@@ -2,14 +2,20 @@
 set -euo pipefail
 
 # World Mysteries Hindi (@worldmysterieshindi)
-# Zero-OAuth, Zero-Bot-Check 24/7 Live Broadcaster (Reads MP4s straight from GitHub Releases!)
+# Zero-OAuth, Zero-Bot-Check, Fast-Cached 24/7 Live Broadcaster
+#
+# Modes (set MODE env var):
+#   prepare  — Download ONLY missing assets from Release & normalize to uniform 1080p30 H.264/AAC (cached!).
+#   stream   — Build shuffled playlist from already-normalized videos_norm/ & push gapless RTMP to YouTube.
+#   all      — Run prepare then stream (default).
 #
 # Env vars:
-#   YOUTUBE_STREAM_KEY   (required) — Stream Key from YouTube Studio -> Go Live
-#   GITHUB_REPOSITORY    (required) — e.g. jaiprksh015/wmh-stream
-#   RELEASE_TAG          (optional) — default: videos-v1
-#   MAX_RUNTIME_MINUTES  (optional) — stop cleanly after N minutes (default 0 = unlimited)
+#   YOUTUBE_STREAM_KEY   (required for stream/all)
+#   GITHUB_REPOSITORY    (required for prepare/all)
+#   RELEASE_TAG          (optional, default: videos-v1)
+#   MAX_RUNTIME_MINUTES  (optional, default: 0 = unlimited)
 
+MODE="${MODE:-all}"
 RAW_DIR="videos_raw"
 NORM_DIR="videos_norm"
 PLAYLIST_FILE="playlist.txt"
@@ -24,30 +30,23 @@ MAXRATE="3200k"
 BUFSIZE="6400k"
 AUDIO_BITRATE="128k"
 
-if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
-  echo "ERROR: YOUTUBE_STREAM_KEY set nahi hai." >&2
-  exit 1
-fi
-
-if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
-  echo "ERROR: GITHUB_REPOSITORY set nahi hai." >&2
-  exit 1
-fi
-
-RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
-
 mkdir -p "$RAW_DIR" "$NORM_DIR"
 
-echo "[1/3] Fetching video list from GitHub Release '${RELEASE_TAG}' in ${GITHUB_REPOSITORY} ..."
-API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
+if [[ "$MODE" == "prepare" || "$MODE" == "all" ]]; then
+  if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
+    echo "ERROR: GITHUB_REPOSITORY set nahi hai." >&2
+    exit 1
+  fi
 
-# Fetch all .mp4 / .mov / .mkv asset download URLs from the release
-mapfile -t ASSETS < <(
-  curl -sfSL \
-    -H "Accept: application/vnd.github+json" \
-    ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
-    "$API_URL" |
-  python3 -c '
+  echo "[1/2] Checking video list in GitHub Release '${RELEASE_TAG}' (${GITHUB_REPOSITORY}) ..."
+  API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
+
+  mapfile -t ASSETS < <(
+    curl -sfSL \
+      -H "Accept: application/vnd.github+json" \
+      ${GITHUB_TOKEN:+-H "Authorization: Bearer ${GITHUB_TOKEN}"} \
+      "$API_URL" |
+    python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 for a in data.get("assets", []):
@@ -56,46 +55,55 @@ for a in data.get("assets", []):
     if name.lower().endswith((".mp4", ".mov", ".mkv")) and url:
         print(f"{name}\t{url}")
 '
-)
+  )
 
-if [[ ${#ASSETS[@]} -eq 0 ]]; then
-  echo "ERROR: Release '${RELEASE_TAG}' mein koi .mp4 video file nahi mili." >&2
-  echo "Go to: https://github.com/${GITHUB_REPOSITORY}/releases/new (tag: ${RELEASE_TAG}) aur apni MP4 videos upload karein." >&2
+  if [[ ${#ASSETS[@]} -eq 0 ]]; then
+    echo "ERROR: Release '${RELEASE_TAG}' mein koi .mp4 video file nahi mili." >&2
+    exit 1
+  fi
+
+  echo "Found ${#ASSETS[@]} video(s) in release '${RELEASE_TAG}'."
+  NEED_ENCODE=0
+  for entry in "${ASSETS[@]}"; do
+    name="${entry%%$'\t'*}"
+    url="${entry#*$'\t'}"
+    stem="${name%.*}"
+    dst="${NORM_DIR}/${stem}.mp4"
+    if [[ -s "$dst" ]]; then
+      echo "  [CACHE HIT] Skipping already-normalized: ${stem}.mp4"
+      continue
+    fi
+    NEED_ENCODE=1
+    out="${RAW_DIR}/${name}"
+    if [[ ! -s "$out" ]]; then
+      echo "  Downloading: ${name} ..."
+      curl -sfSL -L "$url" -o "$out"
+    fi
+    echo "  Normalizing (1080p30 ${VIDEO_BITRATE}): ${name}"
+    ffmpeg -nostdin -y -i "$out" \
+      -vf "scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease,pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+      -r "$FPS" -g $((FPS * 2)) -keyint_min $((FPS * 2)) \
+      -c:v libx264 -preset veryfast -profile:v high \
+      -b:v "$VIDEO_BITRATE" -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
+      -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 -ac 2 \
+      -movflags +faststart \
+      "$dst" && rm -f "$out" || rm -f "$dst"
+  done
+
+  COUNT_READY=$(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | wc -l)
+  echo "Prepared ${COUNT_READY} normalized video(s) in ${NORM_DIR}/ (new encoded: ${NEED_ENCODE})."
+fi
+
+if [[ "$MODE" == "prepare" ]]; then
+  exit 0
+fi
+
+if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
+  echo "ERROR: YOUTUBE_STREAM_KEY set nahi hai." >&2
   exit 1
 fi
 
-echo "Found ${#ASSETS[@]} video(s) in release '${RELEASE_TAG}'."
-for entry in "${ASSETS[@]}"; do
-  name="${entry%%$'\t'*}"
-  url="${entry#*$'\t'}"
-  out="${RAW_DIR}/${name}"
-  if [[ -s "$out" ]]; then
-    continue
-  fi
-  echo "  Downloading: ${name} ..."
-  curl -sfSL -L "$url" -o "$out"
-done
-
-echo "[2/3] Normalizing videos to uniform 1080p30 Full HD H.264/AAC for gapless streaming ..."
-shopt -s nullglob
-for src in "$RAW_DIR"/*; do
-  [[ -f "$src" ]] || continue
-  base="$(basename "$src")"
-  stem="${base%.*}"
-  dst="${NORM_DIR}/${stem}.mp4"
-  if [[ -s "$dst" ]]; then
-    continue
-  fi
-  echo "  Normalizing: ${base}"
-  ffmpeg -nostdin -y -i "$src" \
-    -vf "scale=${WIDTH}:${HEIGHT}:force_original_aspect_ratio=decrease,pad=${WIDTH}:${HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
-    -r "$FPS" -g $((FPS * 2)) -keyint_min $((FPS * 2)) \
-    -c:v libx264 -preset veryfast -profile:v high \
-    -b:v "$VIDEO_BITRATE" -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
-    -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 -ac 2 \
-    -movflags +faststart \
-    "$dst" && rm -f "$src" || rm -f "$dst"
-done
+RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
 
 mapfile -t norm_files < <(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | shuf)
 if [[ ${#norm_files[@]} -eq 0 ]]; then
@@ -111,7 +119,7 @@ for round in 1 2 3 4 5; do
   done < <(printf '%s\n' "${norm_files[@]}" | shuf)
 done
 
-echo "[3/3] Starting gapless 24/7 YouTube Live stream (${#norm_files[@]} unique videos, max runtime: ${MAX_RUNTIME_MINUTES}m) ..."
+echo "[STREAM] Starting gapless 24/7 YouTube Live stream (${#norm_files[@]} unique videos, max runtime: ${MAX_RUNTIME_MINUTES}m) ..."
 FFMPEG_CMD=(
   ffmpeg -nostdin -re -stream_loop -1 -f concat -safe 0 -i "$PLAYLIST_FILE"
   -c copy -flvflags no_duration_filesize
