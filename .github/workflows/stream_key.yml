@@ -39,18 +39,54 @@ jobs:
           fi
           /tmp/ffmpeg_bin/ffmpeg -version 2>/dev/null | head -n 1 || ffmpeg -version | head -n 1
 
-      - name: Run gapless 24/7 Stream Key broadcaster
+      - name: Compute release cache key
+        id: rel
         env:
-          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: "videos-v1"
+        run: |
+          SIG=$(curl -sfSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" | \
+            python3 -c 'import json,sys,hashlib; d=json.load(sys.stdin); names=sorted(a["name"]+":"+str(a["size"]) for a in d.get("assets",[]) if a["name"].lower().endswith((".mp4",".mov",".mkv"))); print(hashlib.sha256(",".join(names).encode()).hexdigest()[:12])')
+          echo "key=wmh-norm-${RELEASE_TAG}-${SIG}" >> "$GITHUB_OUTPUT"
+          echo "Cache key: wmh-norm-${RELEASE_TAG}-${SIG}"
+
+      - name: Restore pre-normalized videos from cache
+        id: cache_restore
+        uses: actions/cache/restore@v4
+        with:
+          path: videos_norm
+          key: ${{ steps.rel.outputs.key }}
+          restore-keys: |
+            wmh-norm-videos-v1-
+
+      - name: Download & normalize only missing videos
+        env:
+          MODE: "prepare"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: "videos-v1"
+        run: |
+          sed -i 's/\r$//' stream_wmh.sh
+          chmod +x stream_wmh.sh
+          ./stream_wmh.sh
+
+      - name: Save pre-normalized videos to cache (for ~1 min future startup)
+        if: steps.cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: videos_norm
+          key: ${{ steps.rel.outputs.key }}
+
+      - name: Stream gapless 24/7 to YouTube Live
+        env:
+          MODE: "stream"
+          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
           MAX_RUNTIME_MINUTES: "345"
         run: |
           if [ -z "$YOUTUBE_STREAM_KEY" ]; then
             echo "ERROR: Add YOUTUBE_STREAM_KEY in Settings -> Secrets -> Actions."
             exit 1
           fi
-          sed -i 's/\r$//' stream_wmh.sh
-          chmod +x stream_wmh.sh
           ./stream_wmh.sh
