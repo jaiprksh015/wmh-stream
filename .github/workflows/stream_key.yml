@@ -3,7 +3,7 @@ name: WMH Live Stream (No-OAuth Stream Key 24/7)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 0,6,12,18 * * *"
+    - cron: "0 */4 * * *"
 
 concurrency:
   group: wmh-live-stream
@@ -15,7 +15,7 @@ permissions:
 jobs:
   live-stream:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 358
 
     steps:
       - name: Checkout repo
@@ -45,7 +45,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: "videos-v1"
-          MAX_RUNTIME_MINUTES: "300"
+          MAX_RUNTIME_MINUTES: "345"
         run: |
           if [ -z "$YOUTUBE_STREAM_KEY" ]; then
             echo "ERROR: Add YOUTUBE_STREAM_KEY in Settings -> Secrets -> Actions."
