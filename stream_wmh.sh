@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # World Mysteries Hindi (@worldmysterieshindi)
-# Zero-OAuth, Zero-Bot-Check, Fast-Cached 24/7 Live Broadcaster
+# Zero-OAuth, Zero-Bot-Check, Fast-Cached, Auto-Reconnect 24/7 Live Broadcaster
 #
 # Modes (set MODE env var):
 #   prepare  — Download ONLY missing assets from Release & normalize to uniform 1080p30 H.264/AAC (cached!).
-#   stream   — Build shuffled playlist from already-normalized videos_norm/ & push gapless RTMP to YouTube.
+#   stream   — Build shuffled playlist from already-normalized videos_norm/ & push gapless RTMP
+#              with automatic 5-second reconnect/recovery if YouTube drops the connection.
 #   all      — Run prepare then stream (default).
 #
 # Env vars:
@@ -29,8 +30,33 @@ VIDEO_BITRATE="3200k"
 MAXRATE="3200k"
 BUFSIZE="6400k"
 AUDIO_BITRATE="128k"
+RECONNECT_DELAY_SECONDS=5
+
+STOP_REQUESTED=0
+on_stop() {
+  echo "[SIGNAL] Stop requested; exiting cleanly."
+  STOP_REQUESTED=1
+}
+trap on_stop SIGTERM SIGINT
 
 mkdir -p "$RAW_DIR" "$NORM_DIR"
+
+build_playlist() {
+  local -a files
+  mapfile -t files < <(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | shuf)
+  if [[ ${#files[@]} -eq 0 ]]; then
+    echo "ERROR: ${NORM_DIR}/ mein koi video ready nahi hui." >&2
+    return 1
+  fi
+  : > "$PLAYLIST_FILE"
+  for round in 1 2 3 4 5; do
+    while IFS= read -r f; do
+      esc="${f//\'/\'\\\'\'}"
+      printf "file '%s'\n" "$esc" >> "$PLAYLIST_FILE"
+    done < <(printf '%s\n' "${files[@]}" | shuf)
+  done
+  echo "[PLAYLIST] Ready with ${#files[@]} unique normalized videos (5 shuffled rounds)."
+}
 
 if [[ "$MODE" == "prepare" || "$MODE" == "all" ]]; then
   if [[ -z "${GITHUB_REPOSITORY:-}" ]]; then
@@ -104,30 +130,49 @@ if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
 fi
 
 RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
-
-mapfile -t norm_files < <(find "$NORM_DIR" -maxdepth 1 -type f -name "*.mp4" | shuf)
-if [[ ${#norm_files[@]} -eq 0 ]]; then
-  echo "ERROR: ${NORM_DIR}/ mein koi video ready nahi hui." >&2
-  exit 1
-fi
-
-: > "$PLAYLIST_FILE"
-for round in 1 2 3 4 5; do
-  while IFS= read -r f; do
-    esc="${f//\'/\'\\\'\'}"
-    printf "file '%s'\n" "$esc" >> "$PLAYLIST_FILE"
-  done < <(printf '%s\n' "${norm_files[@]}" | shuf)
-done
-
-echo "[STREAM] Starting gapless 24/7 YouTube Live stream (${#norm_files[@]} unique videos, max runtime: ${MAX_RUNTIME_MINUTES}m) ..."
-FFMPEG_CMD=(
-  ffmpeg -nostdin -re -stream_loop -1 -f concat -safe 0 -i "$PLAYLIST_FILE"
-  -c copy -flvflags no_duration_filesize
-  -f flv "$RTMP_URL"
-)
-
+DEADLINE=0
 if [[ "$MAX_RUNTIME_MINUTES" -gt 0 ]]; then
-  timeout --signal=SIGTERM "$((MAX_RUNTIME_MINUTES * 60))" "${FFMPEG_CMD[@]}" || true
-else
-  "${FFMPEG_CMD[@]}"
+  DEADLINE=$(( $(date +%s) + MAX_RUNTIME_MINUTES * 60 ))
 fi
+
+ATTEMPT=0
+while [[ "$STOP_REQUESTED" -eq 0 ]]; do
+  REM=0
+  if [[ "$DEADLINE" -gt 0 ]]; then
+    NOW=$(date +%s)
+    REM=$(( DEADLINE - NOW ))
+    if [[ "$REM" -le 30 ]]; then
+      echo "[DONE] Reached MAX_RUNTIME_MINUTES (${MAX_RUNTIME_MINUTES}m). Exiting cleanly."
+      break
+    fi
+  fi
+
+  ATTEMPT=$(( ATTEMPT + 1 ))
+  build_playlist || exit 1
+
+  echo "[STREAM] Attempt #${ATTEMPT} — pushing gapless 1080p30 RTMP to YouTube (remaining: ${REM}s, 0=unlimited) ..."
+  FFMPEG_CMD=(
+    ffmpeg -nostdin -fflags +genpts -re -stream_loop -1 -f concat -safe 0 -i "$PLAYLIST_FILE"
+    -c copy -flvflags no_duration_filesize
+    -rw_timeout 15000000
+    -f flv "$RTMP_URL"
+  )
+
+  RC=0
+  if [[ "$REM" -gt 0 ]]; then
+    timeout --signal=SIGTERM "$REM" "${FFMPEG_CMD[@]}" || RC=$?
+  else
+    "${FFMPEG_CMD[@]}" || RC=$?
+  fi
+
+  if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+    break
+  fi
+  if [[ "$RC" -eq 124 ]]; then
+    echo "[DONE] Slot runtime finished cleanly (timeout reached)."
+    break
+  fi
+
+  echo "[WARN] ffmpeg exited (code=${RC}). Auto-reconnecting in ${RECONNECT_DELAY_SECONDS}s ..."
+  sleep "$RECONNECT_DELAY_SECONDS"
+done
