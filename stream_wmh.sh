@@ -6,15 +6,16 @@ set -euo pipefail
 #
 # Modes (set MODE env var):
 #   prepare  — Download ONLY missing assets from Release & normalize to uniform 1080p30 H.264/AAC (cached!).
-#   stream   — Build shuffled playlist from already-normalized videos_norm/ & push gapless RTMP
-#              with automatic 5-second reconnect/recovery if YouTube drops the connection.
+#   stream   — Optional 5-min pre-stream cooldown buffer (so YouTube cleanly closes the previous live),
+#              then push shuffled gapless RTMP with automatic 5-second reconnect/recovery.
 #   all      — Run prepare then stream (default).
 #
 # Env vars:
-#   YOUTUBE_STREAM_KEY   (required for stream/all)
-#   GITHUB_REPOSITORY    (required for prepare/all)
-#   RELEASE_TAG          (optional, default: videos-v1)
-#   MAX_RUNTIME_MINUTES  (optional, default: 0 = unlimited)
+#   YOUTUBE_STREAM_KEY        (required for stream/all)
+#   GITHUB_REPOSITORY         (required for prepare/all)
+#   RELEASE_TAG               (optional, default: videos-v1)
+#   MAX_RUNTIME_MINUTES       (optional, default: 0 = unlimited)
+#   PRE_STREAM_DELAY_SECONDS  (optional, default: 0; set 300 for 5-min gap between streams)
 
 MODE="${MODE:-all}"
 RAW_DIR="videos_raw"
@@ -23,6 +24,7 @@ PLAYLIST_FILE="playlist.txt"
 
 RELEASE_TAG="${RELEASE_TAG:-videos-v1}"
 MAX_RUNTIME_MINUTES="${MAX_RUNTIME_MINUTES:-0}"
+PRE_STREAM_DELAY_SECONDS="${PRE_STREAM_DELAY_SECONDS:-0}"
 WIDTH=1920
 HEIGHT=1080
 FPS=30
@@ -38,6 +40,15 @@ on_stop() {
   STOP_REQUESTED=1
 }
 trap on_stop SIGTERM SIGINT
+
+interruptible_sleep() {
+  local secs="$1"
+  local i=0
+  while [[ "$i" -lt "$secs" && "$STOP_REQUESTED" -eq 0 ]]; do
+    sleep 1
+    i=$(( i + 1 ))
+  done
+}
 
 mkdir -p "$RAW_DIR" "$NORM_DIR"
 
@@ -129,6 +140,14 @@ if [[ -z "${YOUTUBE_STREAM_KEY:-}" ]]; then
   exit 1
 fi
 
+if [[ "$PRE_STREAM_DELAY_SECONDS" -gt 0 ]]; then
+  echo "[BUFFER] Waiting ${PRE_STREAM_DELAY_SECONDS}s before connecting so YouTube cleanly resets the live room..."
+  interruptible_sleep "$PRE_STREAM_DELAY_SECONDS"
+  if [[ "$STOP_REQUESTED" -eq 1 ]]; then
+    exit 0
+  fi
+fi
+
 RTMP_URL="rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
 DEADLINE=0
 if [[ "$MAX_RUNTIME_MINUTES" -gt 0 ]]; then
@@ -174,5 +193,5 @@ while [[ "$STOP_REQUESTED" -eq 0 ]]; do
   fi
 
   echo "[WARN] ffmpeg exited (code=${RC}). Auto-reconnecting in ${RECONNECT_DELAY_SECONDS}s ..."
-  sleep "$RECONNECT_DELAY_SECONDS"
+  interruptible_sleep "$RECONNECT_DELAY_SECONDS"
 done
