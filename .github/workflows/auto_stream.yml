@@ -2,8 +2,8 @@ name: WMH Auto Live Stream (YouTube Data API v3)
 
 on:
   workflow_dispatch: # Manual Run button (uncomment cron below after adding YT_CLIENT_SECRET_JSON & YT_TOKEN_JSON secrets)
-  # schedule:
-  #   - cron: "0 */4 * * *"
+  schedule:
+    - cron: "0 */4 * * *"
 
 concurrency:
   group: wmh-live-stream
