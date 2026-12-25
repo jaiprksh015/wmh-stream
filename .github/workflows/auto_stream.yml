@@ -1,7 +1,9 @@
-name: WMH Auto Live Stream (24/7 Quota-Safe Slots)
+name: WMH Auto Live Stream (YouTube Data API v3)
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: # Manual Run button (uncomment cron below after adding YT_CLIENT_SECRET_JSON & YT_TOKEN_JSON secrets)
+  # schedule:
+  #   - cron: "0 */4 * * *"
 
 concurrency:
   group: wmh-live-stream
@@ -13,7 +15,7 @@ permissions:
 jobs:
   stream-slot:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 358
 
     steps:
       - name: Checkout repo
@@ -24,13 +26,32 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg
+      - name: Install static FFmpeg (fast)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          mkdir -p "$HOME/.local/bin"
+          curl -sSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+            | tar -xJ --strip-components=2 -C "$HOME/.local/bin" --wildcards "*/bin/ffmpeg" "*/bin/ffprobe"
+          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/ffmpeg" -version | head -n 1
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
+
+      - name: Restore normalized video cache
+        uses: actions/cache@v4
+        with:
+          path: work/norm
+          key: wmh-norm-1080p-v1-videos-v1
+          restore-keys: |
+            wmh-norm-1080p-v1-
+
+      - name: Prepare normalized videos (skipped when cached)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NORM_DIR: work/norm
+          RAW_DIR: work/raw
+        run: python auto_live_streamer.py --prepare-only
 
       - name: Restore YouTube OAuth credentials from GitHub Secrets
         env:
@@ -44,8 +65,13 @@ jobs:
           printf '%s' "$YT_CLIENT_SECRET_JSON" > client_secret.json
           printf '%s' "$YT_TOKEN_JSON" > token.json
 
-      - name: Run per-video live stream rotator
+      - name: Run YouTube Data API live broadcast
         env:
-          MAX_RUNTIME_MINUTES: "310"
+          MAX_RUNTIME_MINUTES: "340"
+          PRE_STREAM_DELAY_SECONDS: "30"
+          RECONNECT_DELAY_SECONDS: "5"
           UPLOAD_THUMBNAILS: "true"
+          NORM_DIR: work/norm
+          RAW_DIR: work/raw
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python auto_live_streamer.py
