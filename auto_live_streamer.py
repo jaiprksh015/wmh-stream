@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """
 World Mysteries Hindi (@worldmysterieshindi)
-Automated Per-Video YouTube Live Broadcast Rotator (Quota-Safe + Thumbnails + GitHub Actions Ready)
+Automated YouTube Data API v3 Live Streamer (GitHub Release + Cache Ready)
 
-Key reliability features:
-- Uses `python -m yt_dlp` fallback if `yt-dlp` binary isn't on PATH.
-- Queries YouTube Data API `liveBroadcasts().list(mine=True)` (1 unit) to count broadcasts
-  already created today (UTC), so ephemeral GitHub Actions runners ALWAYS respect the
-  daily free quota cap (default 45/day with thumbnails = ~9,000 / 10,000 units/day).
-- Respects `--max-runtime-minutes` (or `MAX_RUNTIME_MINUTES` env var) so GitHub Actions
-  stops gracefully, transitions the active broadcast to `complete`, and never gets killed
-  mid-stream leaving an orphaned live broadcast.
-- Graceful SIGTERM/SIGINT handler to cleanly complete the active broadcast.
-- Handles YouTube `quotaExceeded` gracefully instead of looping/spamming API errors.
-- Downloads original thumbnails + titles + descriptions via yt-dlp (`extra_urls.txt` included).
-- Handles Unlisted videos (`https://youtu.be/3MuvIp6Kvwk`) cleanly.
+Features:
+- NO yt-dlp needed on GitHub Actions IPs (reads all 34 MP4s from GitHub Release `videos-v1`).
+- Verifies authorized YouTube channel ID is `UC5yGm_NofKUiFTPdsr7-jJQ` (World Mysteries Hindi)
+  before saving `token.json` or going live.
+- Continuous mode (default): creates ONE fresh YouTube liveBroadcast per ~5h40m slot with:
+  * Exact permanent title & SEO description & 18 tags
+  * Category ID 24 (Entertainment) & Privacy Public (watch hours count)
+  * Permanent thumbnail `wmh_24x7_thumbnail.jpg` uploaded via `thumbnails.set`
+  * Shuffled loop of all pre-normalized 1080p30 videos via FFmpeg (`-c copy` when ready)
+  * 5-second FFmpeg auto-reconnect loop (`-fflags +genpts`, `-rw_timeout 15000000`)
+  * Clean `liveBroadcasts.transition(broadcastStatus="complete")` on exit / SIGTERM
+- Supports `--auth-only` to generate `token.json` safely on your local PC once.
+- Supports `PRE_STREAM_DELAY_SECONDS` (default 30s in API mode since each run creates a fresh room).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -26,10 +28,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -38,71 +42,112 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-# ---- Config ----
-CHANNEL_URL = "https://www.youtube.com/@worldmysterieshindi/videos"
-EXTRA_URLS_FILE = Path("extra_urls.txt")
-VIDEOS_DIR = Path("videos")
+# ---- Channel & Repo Config ----
+EXPECTED_CHANNEL_ID = os.getenv("EXPECTED_CHANNEL_ID", "UC5yGm_NofKUiFTPdsr7-jJQ")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "jaiprksh015/wmh-stream")
+RELEASE_TAG = os.getenv("RELEASE_TAG", "videos-v1")
+
 CLIENT_SECRET_FILE = Path("client_secret.json")
 TOKEN_FILE = Path("token.json")
 STREAM_CACHE_FILE = Path("yt_stream_cache.json")
+THUMBNAIL_FILE = Path(os.getenv("THUMBNAIL_FILE", "wmh_24x7_thumbnail.jpg"))
+
+NORM_DIR = Path(os.getenv("NORM_DIR", "work/norm"))
+RAW_DIR = Path(os.getenv("RAW_DIR", "work/raw"))
 
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 
-PRIVACY_STATUS = "public"       # Keep "public" so watch hours count toward monetization
-COOLDOWN_SECONDS = 15           # Gap between ending one live stream & starting the next
-TITLE_SUFFIX = " | LIVE | World Mysteries Hindi"
+# ---- Permanent 24/7 SEO Metadata ----
+PERMANENT_TITLE = os.getenv(
+    "LIVE_TITLE",
+    "24/7 LIVE: रहस्यों की दुनिया | दुनिया के अनसुलझे रहस्य | World Mysteries Hindi",
+)
+PERMANENT_CATEGORY_ID = os.getenv("LIVE_CATEGORY_ID", "24")  # 24 = Entertainment
+PRIVACY_STATUS = os.getenv("LIVE_PRIVACY", "public")
 
-# ---- Daily Quota-Safe Plan (10,000 units/day free YouTube API quota) ----
-# Each new broadcast cycle costs ~200 units WITH thumbnail (insert 50 + bind 50 + transition 50 + thumbnail 50).
-# Hard cap: 45 broadcasts/day * 200 = 9,000 units/day (leaves ~1,000 units/day safety buffer).
+PERMANENT_DESCRIPTION = (
+    "🔴 24/7 LIVE: रहस्यों की दुनिया — World Mysteries Hindi (@worldmysterieshindi)\n\n"
+    "दुनिया और भारत के सबसे बड़े अनसुलझे रहस्यों, ऐतिहासिक घटनाओं, साइंस मिस्ट्रीज़, पौराणिक कथाओं "
+    "और चर्चित केस स्टडीज़ पर आधारित नॉन-स्टॉप डॉक्यूमेंट्री लाइव स्ट्रीम।\n\n"
+    "इस 24/7 लाइव में क्या देखें:\n"
+    "• भारत और दुनिया के अनसुलझे रहस्य (Unsolved Mysteries in Hindi)\n"
+    "• नेताजी सुभाष चंद्र बोस और ऐतिहासिक गुप्त खज़ाने\n"
+    "• बरमूडा ट्रायंगल, रूपकुंड झील, Cicada 3301 और पद्मनाभस्वामी मंदिर\n"
+    "• विज्ञान, DNA, पुनर्जन्म और पौराणिक कहानियाँ\n"
+    "• चर्चित केस स्टडीज़ और जांच आधारित डॉक्यूमेंट्री\n\n"
+    "🔔 नए रहस्यमयी वीडियो और लगातार लाइव के लिए सब्सक्राइब करें:\n"
+    "https://www.youtube.com/@worldmysterieshindi\n\n"
+    "⚠️ Disclaimer: यह लाइव स्ट्रीम सार्वजनिक स्रोतों, रिपोर्ट्स और ऐतिहासिक दस्तावेज़ों पर आधारित "
+    "शैक्षिक व मनोरंजन (Documentary/Analysis) प्रस्तुति है।\n\n"
+    "#WorldMysteriesHindi #UnsolvedMysteries #RahasyoKiDuniya #HindiDocumentary "
+    "#24x7Live #IndianMysteries #LiveNow #MysteryInHindi #UnsolvedCases #HistoricalMysteries"
+)
+
+PERMANENT_TAGS = [
+    "World Mysteries Hindi",
+    "रहस्यों की दुनिया",
+    "24/7 live",
+    "unsolved mysteries in hindi",
+    "hindi documentary",
+    "indian mysteries",
+    "mystery live stream",
+    "unsolved cases india",
+    "netaji subhas chandra bose mystery",
+    "cicada 3301 hindi",
+    "roopkund lake mystery",
+    "bermuda triangle hindi",
+    "padmanabhaswamy temple mystery",
+    "rahasya videos",
+    "hindi mystery channel",
+    "live documentary hindi",
+    "unexplained mysteries",
+    "history mysteries in hindi",
+]
+
+# ---- Timing & Encoding Config ----
+MAX_RUNTIME_MINUTES = int(os.getenv("MAX_RUNTIME_MINUTES", "340"))
+PRE_STREAM_DELAY_SECONDS = int(os.getenv("PRE_STREAM_DELAY_SECONDS", "30"))
+RECONNECT_DELAY_SECONDS = int(os.getenv("RECONNECT_DELAY_SECONDS", "5"))
 UPLOAD_THUMBNAILS = os.getenv("UPLOAD_THUMBNAILS", "true").lower() not in ("0", "false", "no")
-MAX_BROADCASTS_PER_DAY = int(os.getenv("MAX_BROADCASTS_PER_DAY", "45" if UPLOAD_THUMBNAILS else "60"))
 
-# Max runtime per slot (0 = unlimited, useful for a dedicated VPS; set ~310 on GitHub Actions)
-MAX_RUNTIME_MINUTES = int(os.getenv("MAX_RUNTIME_MINUTES", "0"))
 START_TIME = time.monotonic()
-
-# Download only public channel videos + extra_urls.txt (never commits videos back to repo)
-DOWNLOAD_ARCHIVE_ONLY_TO_TEMP = True
-MAX_VIDEO_HEIGHT = int(os.getenv("MAX_VIDEO_HEIGHT", "720"))
-
-# FFmpeg encoding settings (720p30 stable for GitHub Actions & YouTube)
-WIDTH = 1280
-HEIGHT = 720
-FPS = 30
-VIDEO_BITRATE = "2500k"
-MAXRATE = "2500k"
-BUFSIZE = "5000k"
-AUDIO_BITRATE = "128k"
-PRESET = "veryfast"
-
 _stop_requested = False
 
 
 def _handle_stop_signal(signum, _frame) -> None:
     global _stop_requested
-    print(f"\n[Signal] Received signal {signum}; will end active broadcast cleanly.")
+    print(f"\n[Signal] Received signal {signum}; shutting down cleanly.", flush=True)
     _stop_requested = True
 
 
-def _yt_dlp_cmd() -> List[str]:
-    if shutil.which("yt-dlp"):
-        return ["yt-dlp"]
-    return [sys.executable, "-m", "yt_dlp"]
+def _remaining_seconds() -> Optional[float]:
+    if MAX_RUNTIME_MINUTES <= 0:
+        return None
+    return (MAX_RUNTIME_MINUTES * 60) - (time.monotonic() - START_TIME)
 
 
-def check_dependencies() -> None:
-    if not shutil.which("ffmpeg"):
-        print("ERROR: ffmpeg install nahi hai ya PATH mein nahi hai.", file=sys.stderr)
+def _sleep_interruptible(seconds: int, label: str = "") -> None:
+    if seconds <= 0:
+        return
+    if label:
+        print(f"[Wait] {label} ({seconds}s)...", flush=True)
+    end = time.monotonic() + seconds
+    while not _stop_requested and time.monotonic() < end:
+        time.sleep(min(1.0, end - time.monotonic()))
+
+
+def verify_channel(youtube) -> Tuple[str, str]:
+    resp = youtube.channels().list(part="id,snippet", mine=True).execute()
+    items = resp.get("items", [])
+    if not items:
+        print("ERROR: Is Google login ke sath koi YouTube channel nahi mila.", file=sys.stderr)
         sys.exit(1)
-    try:
-        subprocess.run(_yt_dlp_cmd() + ["--version"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        print("ERROR: yt-dlp install nahi hai.", file=sys.stderr)
-        sys.exit(1)
+    ch_id = items[0]["id"]
+    ch_title = items[0].get("snippet", {}).get("title", "Unknown")
+    return ch_id, ch_title
 
 
-def get_youtube_client():
+def get_youtube_client(interactive: bool = False):
     creds: Optional[Credentials] = None
     if TOKEN_FILE.exists():
         creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
@@ -111,142 +156,54 @@ def get_youtube_client():
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
             TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
-        else:
+        elif interactive:
             if not CLIENT_SECRET_FILE.exists():
-                print(
-                    f"ERROR: {CLIENT_SECRET_FILE} nahi mili.",
-                    file=sys.stderr,
-                )
+                print(f"ERROR: {CLIENT_SECRET_FILE} nahi mili.", file=sys.stderr)
                 sys.exit(1)
             flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET_FILE), SCOPES)
             creds = flow.run_local_server(
                 port=0,
                 access_type="offline",
-                prompt="consent",
+                prompt="select_account consent",
                 open_browser=True,
             )
+            temp_yt = build("youtube", "v3", credentials=creds)
+            ch_id, ch_title = verify_channel(temp_yt)
+            if ch_id != EXPECTED_CHANNEL_ID:
+                print(
+                    f"\nERROR: Galat channel select hua!\n"
+                    f"  Mila:     {ch_title} ({ch_id})\n"
+                    f"  Chahiye:  World Mysteries Hindi ({EXPECTED_CHANNEL_ID})\n"
+                    f"Safety ke liye token.json save NAHI kiya gaya.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
             TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
-
-    return build("youtube", "v3", credentials=creds)
-
-
-def count_todays_broadcasts(youtube) -> int:
-    """Count broadcasts created today (UTC) via YouTube API (costs only 1 quota unit)."""
-    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    total = 0
-    page_token: Optional[str] = None
-    try:
-        while True:
-            resp = youtube.liveBroadcasts().list(
-                part="id,snippet",
-                broadcastType="all",
-                mine=True,
-                maxResults=50,
-                pageToken=page_token,
-            ).execute()
-            items = resp.get("items", [])
-            for item in items:
-                published = item.get("snippet", {}).get("publishedAt", "")
-                if published.startswith(today_prefix):
-                    total += 1
-            page_token = resp.get("nextPageToken")
-            if not page_token or total >= MAX_BROADCASTS_PER_DAY:
-                break
-    except HttpError as e:
-        print(f"[Quota] Note: could not list today's broadcasts ({e}).")
-    return total
-
-
-def _remaining_runtime_seconds() -> Optional[float]:
-    if MAX_RUNTIME_MINUTES <= 0:
-        return None
-    elapsed = time.monotonic() - START_TIME
-    return (MAX_RUNTIME_MINUTES * 60) - elapsed
-
-
-def _should_stop_before_next_video(estimated_seconds: int) -> bool:
-    if _stop_requested:
-        return True
-    remaining = _remaining_runtime_seconds()
-    if remaining is None:
-        return False
-    # Leave at least 3 minutes margin so GitHub Actions exits cleanly before hard timeout
-    needed = max(180, estimated_seconds + COOLDOWN_SECONDS + 90)
-    if remaining < needed:
-        print(f"[Slot] Remaining slot time {int(remaining)}s < needed {int(needed)}s; exiting cleanly.")
-        return True
-    return False
-
-
-def download_videos() -> None:
-    VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-    fmt = (
-        f"bestvideo[height<={MAX_VIDEO_HEIGHT}][ext=mp4]+bestaudio[ext=m4a]"
-        f"/best[height<={MAX_VIDEO_HEIGHT}][ext=mp4]/best[height<={MAX_VIDEO_HEIGHT}]"
-    )
-    common_cmd = _yt_dlp_cmd() + [
-        "-f", fmt,
-        "--merge-output-format", "mp4",
-        "--no-overwrites",
-        "--write-info-json",
-        "--write-thumbnail",
-        "--convert-thumbnails", "jpg",
-        "--ignore-errors",
-        "--no-playlist-reverse",
-    ]
-
-    # Public channel videos
-    print(f"[Sync] Downloading public videos + thumbnails from {CHANNEL_URL} ...")
-    subprocess.run(
-        common_cmd + ["-o", str(VIDEOS_DIR / "%(id)s.%(ext)s"), CHANNEL_URL],
-        check=False,
-    )
-
-    # Extra / unlisted URLs from extra_urls.txt
-    if EXTRA_URLS_FILE.exists():
-        for raw in EXTRA_URLS_FILE.read_text(encoding="utf-8").splitlines():
-            url = raw.strip()
-            if not url or url.startswith("#"):
-                continue
-            print(f"[Sync] Downloading extra/unlisted URL + thumbnail: {url}")
-            subprocess.run(
-                common_cmd + ["-o", str(VIDEOS_DIR / "extra_%(id)s.%(ext)s"), url],
-                check=False,
+            print(f"[OK] Sahi channel verified & token.json saved: {ch_title} ({ch_id})", flush=True)
+            return temp_yt
+        else:
+            print(
+                "ERROR: token.json missing ya invalid hai. "
+                "Local PC par `python auto_live_streamer.py --auth-only` chalayein.",
+                file=sys.stderr,
             )
+            sys.exit(1)
 
-
-def load_video_catalog() -> List[Dict[str, object]]:
-    catalog: List[Dict[str, object]] = []
-    for mp4 in sorted(VIDEOS_DIR.glob("*.mp4")):
-        info_path = mp4.with_suffix(".info.json")
-        thumb_path = mp4.with_suffix(".jpg")
-        title = mp4.stem
-        description = "World Mysteries Hindi — Automated Live Stream"
-        duration = 0
-        if info_path.exists():
-            try:
-                info = json.loads(info_path.read_text(encoding="utf-8"))
-                title = (info.get("title") or title).strip()
-                desc = (info.get("description") or "").strip()
-                if desc:
-                    description = desc[:4500]
-                duration = int(info.get("duration") or 0)
-            except Exception:
-                pass
-        catalog.append(
-            {
-                "path": str(mp4),
-                "title": title,
-                "description": description,
-                "thumbnail": str(thumb_path) if thumb_path.exists() else "",
-                "duration": duration,
-            }
+    yt = build("youtube", "v3", credentials=creds)
+    ch_id, ch_title = verify_channel(yt)
+    if ch_id != EXPECTED_CHANNEL_ID:
+        print(
+            f"ERROR: token.json galat channel ({ch_title} / {ch_id}) ka hai! "
+            f"Expected: {EXPECTED_CHANNEL_ID}",
+            file=sys.stderr,
         )
-    return catalog
+        sys.exit(2)
+    print(f"[Auth] Verified channel: {ch_title} ({ch_id})", flush=True)
+    return yt
 
 
 def get_or_create_stream(youtube) -> Tuple[str, str]:
-    """Reuse a single persistent YouTube RTMP liveStream resource (find existing via API first)."""
+    """Reuse a single persistent RTMP liveStream resource for API mode."""
     if STREAM_CACHE_FILE.exists():
         try:
             data = json.loads(STREAM_CACHE_FILE.read_text(encoding="utf-8"))
@@ -255,7 +212,6 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
         except Exception:
             pass
 
-    # Look up existing reusable stream on YouTube so GitHub runners don't create duplicates
     try:
         existing = youtube.liveStreams().list(
             part="id,snippet,cdn,contentDetails",
@@ -271,52 +227,48 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
                     json.dumps({"stream_id": stream_id, "rtmp_url": rtmp_url}, indent=2),
                     encoding="utf-8",
                 )
-                print(f"[API] Reusing existing stream: {stream_id}")
+                print(f"[API] Reusing existing stream: {stream_id}", flush=True)
                 return stream_id, rtmp_url
-    except HttpError as e:
-        print(f"[API] Could not list existing streams ({e}); will create one.")
+    except HttpError as exc:
+        print(f"[API] Could not list existing streams ({exc}); creating new one.", flush=True)
 
     resp = youtube.liveStreams().insert(
         part="snippet,cdn,contentDetails",
         body={
             "snippet": {
                 "title": "WMH Auto Stream Ingestion",
-                "description": "Reusable RTMP ingestion stream for World Mysteries Hindi",
+                "description": "Reusable 1080p RTMP ingestion stream for World Mysteries Hindi",
             },
             "cdn": {
                 "frameRate": "30fps",
                 "ingestionType": "rtmp",
-                "resolution": "720p",
+                "resolution": "1080p",
             },
             "contentDetails": {"isReusable": True},
         },
     ).execute()
-
     stream_id = resp["id"]
-    ingestion = resp["cdn"]["ingestionInfo"]
-    rtmp_url = f"{ingestion['ingestionAddress'].rstrip('/')}/{ingestion['streamName']}"
+    ing = resp["cdn"]["ingestionInfo"]
+    rtmp_url = f"{ing['ingestionAddress'].rstrip('/')}/{ing['streamName']}"
     STREAM_CACHE_FILE.write_text(
         json.dumps({"stream_id": stream_id, "rtmp_url": rtmp_url}, indent=2),
         encoding="utf-8",
     )
-    print(f"[API] Created reusable stream: {stream_id}")
+    print(f"[API] Created reusable stream: {stream_id}", flush=True)
     return stream_id, rtmp_url
 
 
-def create_and_bind_broadcast(
-    youtube, stream_id: str, title: str, description: str, thumbnail_path: str
-) -> str:
-    safe_title = f"{title}{TITLE_SUFFIX}"
-    if len(safe_title) > 100:
-        safe_title = title[: (100 - len(TITLE_SUFFIX))].rstrip() + TITLE_SUFFIX
-
+def create_and_bind_broadcast(youtube, stream_id: str) -> str:
+    """Create a fresh YouTube liveBroadcast, set SEO metadata + category + thumbnail, and bind."""
+    safe_title = PERMANENT_TITLE[:100]
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     broadcast = youtube.liveBroadcasts().insert(
         part="snippet,status,contentDetails",
         body={
             "snippet": {
                 "title": safe_title,
-                "description": description,
+                "description": PERMANENT_DESCRIPTION,
                 "scheduledStartTime": now_iso,
             },
             "status": {
@@ -328,28 +280,49 @@ def create_and_bind_broadcast(
                 "enableAutoStop": True,
                 "enableDvr": True,
                 "recordFromStart": True,
+                "monitorStream": {"enableMonitorStream": False},
             },
         },
     ).execute()
-
     broadcast_id = broadcast["id"]
+
+    # Set Entertainment category + tags on the underlying video resource (costs ~50 units)
+    try:
+        youtube.videos().update(
+            part="snippet",
+            body={
+                "id": broadcast_id,
+                "snippet": {
+                    "title": safe_title,
+                    "description": PERMANENT_DESCRIPTION,
+                    "tags": PERMANENT_TAGS,
+                    "categoryId": PERMANENT_CATEGORY_ID,
+                },
+            },
+        ).execute()
+        print(f"[API] SEO applied (Category {PERMANENT_CATEGORY_ID}, {len(PERMANENT_TAGS)} tags).", flush=True)
+    except HttpError as exc:
+        print(f"[API] SEO update skipped ({exc})", flush=True)
+
+    # Bind to reusable RTMP stream
     youtube.liveBroadcasts().bind(
         part="id,contentDetails",
         id=broadcast_id,
         streamId=stream_id,
     ).execute()
 
-    if UPLOAD_THUMBNAILS and thumbnail_path and Path(thumbnail_path).exists():
+    # Upload permanent thumbnail
+    if UPLOAD_THUMBNAILS and THUMBNAIL_FILE.exists():
         try:
             youtube.thumbnails().set(
                 videoId=broadcast_id,
-                media_body=MediaFileUpload(thumbnail_path, mimetype="image/jpeg"),
+                media_body=MediaFileUpload(str(THUMBNAIL_FILE), mimetype="image/jpeg"),
             ).execute()
-            print(f"[API] Thumbnail uploaded: {thumbnail_path}")
-        except HttpError as e:
-            print(f"[API] Thumbnail skipped ({e})")
+            print(f"[API] Thumbnail uploaded: {THUMBNAIL_FILE}", flush=True)
+        except HttpError as exc:
+            print(f"[API] Thumbnail upload skipped ({exc})", flush=True)
 
-    print(f"[API] New broadcast ready: https://youtube.com/watch?v={broadcast_id} ({safe_title})")
+    print(f"[API] Fresh broadcast ready: https://www.youtube.com/watch?v={broadcast_id}", flush=True)
     return broadcast_id
 
 
@@ -360,131 +333,173 @@ def complete_broadcast(youtube, broadcast_id: str) -> None:
             id=broadcast_id,
             part="id,status",
         ).execute()
-        print(f"[API] Broadcast ended cleanly: {broadcast_id}")
-    except HttpError as e:
-        print(f"[API] Note: transition complete skipped ({e}); enableAutoStop will close it.")
+        print(f"[API] Broadcast completed cleanly: {broadcast_id}", flush=True)
+    except HttpError as exc:
+        print(f"[API] Complete transition note ({exc}); enableAutoStop will close it.", flush=True)
 
 
-def stream_video_ffmpeg(video_path: str, rtmp_url: str) -> None:
-    cmd = [
-        "ffmpeg",
-        "-re",
-        "-i", video_path,
-        "-vf",
-        f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-        f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-        "-c:v", "libx264",
-        "-preset", PRESET,
-        "-profile:v", "high",
-        "-b:v", VIDEO_BITRATE,
-        "-maxrate", MAXRATE,
-        "-bufsize", BUFSIZE,
-        "-g", str(FPS * 2),
-        "-keyint_min", str(FPS * 2),
-        "-r", str(FPS),
-        "-c:a", "aac",
-        "-b:a", AUDIO_BITRATE,
-        "-ar", "44100",
-        "-ac", "2",
-        "-f", "flv",
-        rtmp_url,
+def list_release_mp4_assets() -> List[Tuple[str, str]]:
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{RELEASE_TAG}"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "wmh-streamer"})
+    gh_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        req.add_header("Authorization", f"Bearer {gh_token}")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    assets = [
+        (a["name"], a["browser_download_url"])
+        for a in data.get("assets", [])
+        if str(a.get("name", "")).lower().endswith(".mp4")
     ]
-    print(f"[FFmpeg] Streaming: {video_path}")
-    proc = subprocess.Popen(cmd)
+    return sorted(assets, key=lambda x: x[0])
+
+
+def ensure_normalized_videos() -> List[Path]:
+    """Ensure all MP4s from GitHub Release exist as normalized 1080p30 H.264/AAC files."""
+    if not shutil.which("ffmpeg"):
+        print("ERROR: ffmpeg missing from PATH.", file=sys.stderr)
+        sys.exit(1)
+
+    NORM_DIR.mkdir(parents=True, exist_ok=True)
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+    existing = sorted(p for p in NORM_DIR.glob("*.mp4") if p.stat().st_size > 1_000_000)
     try:
-        while proc.poll() is None:
-            if _stop_requested:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                break
-            time.sleep(1)
-    except KeyboardInterrupt:
-        proc.terminate()
+        assets = list_release_mp4_assets()
+    except Exception as exc:
+        if existing:
+            print(f"[Cache] GitHub release check failed ({exc}); using {len(existing)} cached MP4s.", flush=True)
+            return existing
         raise
+
+    print(f"[Release] Found {len(assets)} MP4 assets in {GITHUB_REPO}@{RELEASE_TAG}.", flush=True)
+    for name, dl_url in assets:
+        out_path = NORM_DIR / name
+        if out_path.exists() and out_path.stat().st_size > 1_000_000:
+            continue
+        raw_path = RAW_DIR / name
+        print(f"[Download] {name} ...", flush=True)
+        urllib.request.urlretrieve(dl_url, str(raw_path))
+        print(f"[Normalize] {name} -> 1080p30 H.264/AAC ...", flush=True)
+        tmp_path = NORM_DIR / f".tmp_{name}"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+                "-i", str(raw_path),
+                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                       "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high",
+                "-b:v", "3200k", "-maxrate", "3200k", "-bufsize", "6400k",
+                "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                "-movflags", "+faststart",
+                str(tmp_path),
+            ],
+            check=True,
+        )
+        tmp_path.replace(out_path)
+        raw_path.unlink(missing_ok=True)
+
+    ready = sorted(p for p in NORM_DIR.glob("*.mp4") if p.stat().st_size > 1_000_000)
+    print(f"[Ready] {len(ready)} normalized videos ready in {NORM_DIR}.", flush=True)
+    return ready
+
+
+def build_playlist_file(videos: List[Path], target: Path) -> None:
+    shuffled = list(videos)
+    random.shuffle(shuffled)
+    lines = []
+    # Repeat list multiple times so a single concat run comfortably spans the whole slot
+    for _ in range(4):
+        for v in shuffled:
+            escaped = str(v.resolve()).replace("'", "'\\''")
+            lines.append(f"file '{escaped}'")
+        random.shuffle(shuffled)
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def stream_loop(videos: List[Path], rtmp_url: str) -> None:
+    """Push continuous RTMP stream with 5s auto-reconnect loop until runtime expires."""
+    with tempfile.TemporaryDirectory() as tmp:
+        playlist_path = Path(tmp) / "playlist.txt"
+        while not _stop_requested:
+            rem = _remaining_seconds()
+            if rem is not None and rem < 60:
+                print(f"[Slot] Remaining runtime {int(rem)}s < 60s; ending slot cleanly.", flush=True)
+                return
+
+            build_playlist_file(videos, playlist_path)
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "warning",
+                "-re",
+                "-fflags", "+genpts",
+                "-f", "concat", "-safe", "0",
+                "-i", str(playlist_path),
+                "-c", "copy",
+                "-rw_timeout", "15000000",
+                "-f", "flv",
+                rtmp_url,
+            ]
+            print(f"[FFmpeg] Starting stream ({len(videos)} videos shuffled, -c copy)...", flush=True)
+            proc = subprocess.Popen(cmd)
+            try:
+                while proc.poll() is None:
+                    rem = _remaining_seconds()
+                    if _stop_requested or (rem is not None and rem <= 0):
+                        print("[FFmpeg] Stopping stream cleanly...", flush=True)
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        return
+                    time.sleep(2)
+                print(f"[FFmpeg] Exited with code {proc.returncode}.", flush=True)
+            except KeyboardInterrupt:
+                proc.terminate()
+                raise
+
+            if _stop_requested:
+                return
+            _sleep_interruptible(RECONNECT_DELAY_SECONDS, "Auto-reconnecting FFmpeg")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="WMH YouTube Data API v3 Live Streamer")
+    parser.add_argument("--auth-only", action="store_true", help="Authorize WMH channel & save token.json")
+    parser.add_argument("--prepare-only", action="store_true", help="Download & normalize release videos only")
+    args = parser.parse_args()
+
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
 
-    check_dependencies()
-    youtube = get_youtube_client()
-    download_videos()
-    catalog = load_video_catalog()
+    if args.auth_only:
+        get_youtube_client(interactive=True)
+        return
 
-    if not catalog:
-        print(f"ERROR: {VIDEOS_DIR}/ mein koi .mp4 video nahi mili.", file=sys.stderr)
+    if args.prepare_only:
+        videos = ensure_normalized_videos()
+        if not videos:
+            print("ERROR: No videos available after prepare step.", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    youtube = get_youtube_client(interactive=False)
+    videos = ensure_normalized_videos()
+    if not videos:
+        print("ERROR: No videos available to stream.", file=sys.stderr)
         sys.exit(1)
 
-    todays_count = count_todays_broadcasts(youtube)
-    print(
-        f"[Ready] Loaded {len(catalog)} videos | Today's broadcasts: {todays_count}/{MAX_BROADCASTS_PER_DAY} | "
-        f"Thumbnails: {UPLOAD_THUMBNAILS} | Max runtime: {MAX_RUNTIME_MINUTES or 'unlimited'}m"
-    )
+    _sleep_interruptible(PRE_STREAM_DELAY_SECONDS, "Pre-stream buffer before creating broadcast")
+    if _stop_requested:
+        return
+
     stream_id, rtmp_url = get_or_create_stream(youtube)
-
-    last_path: Optional[str] = None
-    while not _stop_requested:
-        random.shuffle(catalog)
-        if last_path and len(catalog) > 1 and str(catalog[0]["path"]) == last_path:
-            catalog[0], catalog[1] = catalog[1], catalog[0]
-
-        for item in catalog:
-            est_dur = int(item.get("duration") or 600)
-            if _should_stop_before_next_video(est_dur):
-                return
-
-            if todays_count >= MAX_BROADCASTS_PER_DAY:
-                if MAX_RUNTIME_MINUTES > 0:
-                    print(
-                        f"[Quota] Daily cap reached ({todays_count}/{MAX_BROADCASTS_PER_DAY}). "
-                        "Exiting slot cleanly until next UTC day."
-                    )
-                    return
-                now = datetime.now(timezone.utc)
-                next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=2, second=0, microsecond=0)
-                wait_secs = max(60, int((next_midnight - now).total_seconds()))
-                print(f"[Quota] Daily cap reached. Waiting {wait_secs}s until UTC reset...")
-                time.sleep(wait_secs)
-                todays_count = count_todays_broadcasts(youtube)
-
-            video_path = str(item["path"])
-            title = str(item["title"])
-            description = str(item["description"])
-            thumbnail_path = str(item["thumbnail"])
-            last_path = video_path
-
-            broadcast_id = None
-            try:
-                broadcast_id = create_and_bind_broadcast(
-                    youtube, stream_id, title, description, thumbnail_path
-                )
-                todays_count += 1
-                stream_video_ffmpeg(video_path, rtmp_url)
-            except HttpError as exc:
-                err_str = str(exc)
-                print(f"[API Error] {err_str}")
-                if "quotaExceeded" in err_str:
-                    print("[Quota] YouTube API reported quotaExceeded. Stopping slot safely.")
-                    return
-            except KeyboardInterrupt:
-                print("\n[Stop] Stopping by user request...")
-                if broadcast_id:
-                    complete_broadcast(youtube, broadcast_id)
-                return
-            except Exception as exc:
-                print(f"[Error] {exc}")
-            finally:
-                if broadcast_id:
-                    complete_broadcast(youtube, broadcast_id)
-
-            if _stop_requested:
-                return
-            print(f"[Wait] Cooling down {COOLDOWN_SECONDS}s before next live broadcast...")
-            time.sleep(COOLDOWN_SECONDS)
+    broadcast_id = create_and_bind_broadcast(youtube, stream_id)
+    try:
+        stream_loop(videos, rtmp_url)
+    finally:
+        complete_broadcast(youtube, broadcast_id)
 
 
 if __name__ == "__main__":
