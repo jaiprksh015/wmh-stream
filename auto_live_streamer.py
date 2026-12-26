@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
 World Mysteries Hindi (@worldmysterieshindi)
-Automated YouTube Data API v3 Live Streamer (GitHub Release + Cache Ready)
+Automated YouTube Data API v3 Live Streamer (1 Slot = 1 Video Loop Mode)
 
 Features:
-- NO yt-dlp needed on GitHub Actions IPs (reads all 34 MP4s from GitHub Release `videos-v1`).
-- Verifies authorized YouTube channel ID is `UC5yGm_NofKUiFTPdsr7-jJQ` (World Mysteries Hindi)
-  before saving `token.json` or going live.
-- Continuous mode (default): creates ONE fresh YouTube liveBroadcast per ~5h40m slot with:
-  * Exact permanent title & SEO description & 18 tags
-  * Category ID 24 (Entertainment) & Privacy Public (watch hours count)
-  * Permanent thumbnail `wmh_24x7_thumbnail.jpg` uploaded via `thumbnails.set`
-  * Shuffled loop of all pre-normalized 1080p30 videos via FFmpeg (`-c copy` when ready)
-  * 5-second FFmpeg auto-reconnect loop (`-fflags +genpts`, `-rw_timeout 15000000`)
-  * Clean `liveBroadcasts.transition(broadcastStatus="complete")` on exit / SIGTERM
-- Supports `--auth-only` to generate `token.json` safely on your local PC once.
-- Supports `PRE_STREAM_DELAY_SECONDS` (default 30s in API mode since each run creates a fresh room).
+- NO yt-dlp needed on GitHub Actions IPs (reads MP4s from GitHub Release `videos-v1` + `videos_norm` cache).
+- Verifies authorized YouTube channel ID is `UC5yGm_NofKUiFTPdsr7-jJQ` (World Mysteries Hindi).
+- Default mode (`SLOT_MODE=single_video`):
+  * Picks ONE video per ~5h40m slot in strict sequential order from `catalog.json` (`1 -> 2 -> ... -> N -> 1`).
+  * Remembers the last played index via `[WMH_IDX:NN]` marker in the previous YouTube broadcast description
+    so ephemeral GitHub runners NEVER lose their place.
+  * Creates a fresh YouTube `liveBroadcast` with:
+    - THAT video's exact original title (<=100 chars)
+    - THAT video's exact original thumbnail (`meta_to_upload/<id>.jpg`)
+    - THAT video's exact original description (+ SEO hashtags & `[WMH_IDX:NN]` marker)
+    - Category ID `24` (Entertainment) & Privacy `public` (watch hours count)
+  * Streams that ONE video on loop (`-stream_loop -1 -c copy`) with 5s auto-reconnect.
+  * Transitions the broadcast cleanly to `complete` on exit / SIGTERM.
+- Also supports `SLOT_MODE=all_shuffle` if ever desired.
+- Supports `--auth-only` (local OAuth) and `--prepare-only` (release download + 1080p30 normalize).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -33,7 +37,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -50,38 +54,26 @@ RELEASE_TAG = os.getenv("RELEASE_TAG", "videos-v1")
 CLIENT_SECRET_FILE = Path("client_secret.json")
 TOKEN_FILE = Path("token.json")
 STREAM_CACHE_FILE = Path("yt_stream_cache.json")
-THUMBNAIL_FILE = Path(os.getenv("THUMBNAIL_FILE", "wmh_24x7_thumbnail.jpg"))
+CATALOG_FILE = Path(os.getenv("CATALOG_FILE", "catalog.json"))
+META_DIR = Path(os.getenv("META_DIR", "meta_to_upload"))
+FALLBACK_THUMBNAIL = Path(os.getenv("THUMBNAIL_FILE", "wmh_24x7_thumbnail.jpg"))
 
-NORM_DIR = Path(os.getenv("NORM_DIR", "work/norm"))
+NORM_DIR = Path(os.getenv("NORM_DIR", "videos_norm"))
 RAW_DIR = Path(os.getenv("RAW_DIR", "work/raw"))
 
 SCOPES = ["https://www.googleapis.com/auth/youtube"]
 
-# ---- Permanent 24/7 SEO Metadata ----
+# ---- Slot Mode Config ----
+# "single_video" = 1 slot (~5h40m) loops ONE video with its own original title & original thumbnail
+# "all_shuffle"  = 1 slot loops all videos shuffled with permanent 24/7 title & thumbnail
+SLOT_MODE = os.getenv("SLOT_MODE", "single_video").strip().lower()
+
 PERMANENT_TITLE = os.getenv(
     "LIVE_TITLE",
     "24/7 LIVE: रहस्यों की दुनिया | दुनिया के अनसुलझे रहस्य | World Mysteries Hindi",
 )
 PERMANENT_CATEGORY_ID = os.getenv("LIVE_CATEGORY_ID", "24")  # 24 = Entertainment
 PRIVACY_STATUS = os.getenv("LIVE_PRIVACY", "public")
-
-PERMANENT_DESCRIPTION = (
-    "🔴 24/7 LIVE: रहस्यों की दुनिया — World Mysteries Hindi (@worldmysterieshindi)\n\n"
-    "दुनिया और भारत के सबसे बड़े अनसुलझे रहस्यों, ऐतिहासिक घटनाओं, साइंस मिस्ट्रीज़, पौराणिक कथाओं "
-    "और चर्चित केस स्टडीज़ पर आधारित नॉन-स्टॉप डॉक्यूमेंट्री लाइव स्ट्रीम।\n\n"
-    "इस 24/7 लाइव में क्या देखें:\n"
-    "• भारत और दुनिया के अनसुलझे रहस्य (Unsolved Mysteries in Hindi)\n"
-    "• नेताजी सुभाष चंद्र बोस और ऐतिहासिक गुप्त खज़ाने\n"
-    "• बरमूडा ट्रायंगल, रूपकुंड झील, Cicada 3301 और पद्मनाभस्वामी मंदिर\n"
-    "• विज्ञान, DNA, पुनर्जन्म और पौराणिक कहानियाँ\n"
-    "• चर्चित केस स्टडीज़ और जांच आधारित डॉक्यूमेंट्री\n\n"
-    "🔔 नए रहस्यमयी वीडियो और लगातार लाइव के लिए सब्सक्राइब करें:\n"
-    "https://www.youtube.com/@worldmysterieshindi\n\n"
-    "⚠️ Disclaimer: यह लाइव स्ट्रीम सार्वजनिक स्रोतों, रिपोर्ट्स और ऐतिहासिक दस्तावेज़ों पर आधारित "
-    "शैक्षिक व मनोरंजन (Documentary/Analysis) प्रस्तुति है।\n\n"
-    "#WorldMysteriesHindi #UnsolvedMysteries #RahasyoKiDuniya #HindiDocumentary "
-    "#24x7Live #IndianMysteries #LiveNow #MysteryInHindi #UnsolvedCases #HistoricalMysteries"
-)
 
 PERMANENT_TAGS = [
     "World Mysteries Hindi",
@@ -92,11 +84,6 @@ PERMANENT_TAGS = [
     "indian mysteries",
     "mystery live stream",
     "unsolved cases india",
-    "netaji subhas chandra bose mystery",
-    "cicada 3301 hindi",
-    "roopkund lake mystery",
-    "bermuda triangle hindi",
-    "padmanabhaswamy temple mystery",
     "rahasya videos",
     "hindi mystery channel",
     "live documentary hindi",
@@ -104,12 +91,12 @@ PERMANENT_TAGS = [
     "history mysteries in hindi",
 ]
 
-# ---- Timing & Encoding Config ----
 MAX_RUNTIME_MINUTES = int(os.getenv("MAX_RUNTIME_MINUTES", "340"))
 PRE_STREAM_DELAY_SECONDS = int(os.getenv("PRE_STREAM_DELAY_SECONDS", "30"))
 RECONNECT_DELAY_SECONDS = int(os.getenv("RECONNECT_DELAY_SECONDS", "5"))
 UPLOAD_THUMBNAILS = os.getenv("UPLOAD_THUMBNAILS", "true").lower() not in ("0", "false", "no")
 
+IDX_MARKER_RE = re.compile(r"\[WMH_IDX:(\d+)\]")
 START_TIME = time.monotonic()
 _stop_requested = False
 
@@ -258,9 +245,57 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
     return stream_id, rtmp_url
 
 
-def create_and_bind_broadcast(youtube, stream_id: str) -> str:
-    """Create a fresh YouTube liveBroadcast, set SEO metadata + category + thumbnail, and bind."""
-    safe_title = PERMANENT_TITLE[:100]
+def load_catalog() -> List[Dict[str, object]]:
+    if not CATALOG_FILE.exists():
+        print(f"[Catalog] {CATALOG_FILE} not found.", flush=True)
+        return []
+    try:
+        data = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+    except Exception as exc:
+        print(f"[Catalog] Failed to parse {CATALOG_FILE}: {exc}", flush=True)
+    return []
+
+
+def find_next_video_index(youtube, available_count: int) -> int:
+    """Read last [WMH_IDX:NN] marker from recent YouTube broadcasts; advance +1 mod N."""
+    if available_count <= 0:
+        return 0
+    try:
+        resp = youtube.liveBroadcasts().list(
+            part="id,snippet",
+            broadcastType="all",
+            mine=True,
+            maxResults=15,
+        ).execute()
+        items = resp.get("items", [])
+        # Sort newest first by publishedAt
+        items.sort(key=lambda it: it.get("snippet", {}).get("publishedAt", ""), reverse=True)
+        for item in items:
+            desc = item.get("snippet", {}).get("description", "") or ""
+            m = IDX_MARKER_RE.search(desc)
+            if m:
+                last_idx = int(m.group(1))
+                next_idx = (last_idx + 1) % available_count
+                print(f"[Rotation] Last broadcast used index {last_idx} -> next index {next_idx}", flush=True)
+                return next_idx
+    except HttpError as exc:
+        print(f"[Rotation] Could not read previous broadcast index ({exc}); starting at 0.", flush=True)
+    print("[Rotation] No previous [WMH_IDX] marker found; starting at index 0.", flush=True)
+    return 0
+
+
+def create_and_bind_broadcast(
+    youtube,
+    stream_id: str,
+    title: str,
+    description: str,
+    thumbnail_path: Optional[Path],
+) -> str:
+    """Create a fresh YouTube liveBroadcast, apply SEO metadata + category + thumbnail, and bind."""
+    safe_title = title.strip()[:100]
+    safe_desc = description.strip()[:4900]
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     broadcast = youtube.liveBroadcasts().insert(
@@ -268,7 +303,7 @@ def create_and_bind_broadcast(youtube, stream_id: str) -> str:
         body={
             "snippet": {
                 "title": safe_title,
-                "description": PERMANENT_DESCRIPTION,
+                "description": safe_desc,
                 "scheduledStartTime": now_iso,
             },
             "status": {
@@ -286,7 +321,7 @@ def create_and_bind_broadcast(youtube, stream_id: str) -> str:
     ).execute()
     broadcast_id = broadcast["id"]
 
-    # Set Entertainment category + tags on the underlying video resource (costs ~50 units)
+    # Set Entertainment category + tags on underlying video resource
     try:
         youtube.videos().update(
             part="snippet",
@@ -294,15 +329,15 @@ def create_and_bind_broadcast(youtube, stream_id: str) -> str:
                 "id": broadcast_id,
                 "snippet": {
                     "title": safe_title,
-                    "description": PERMANENT_DESCRIPTION,
+                    "description": safe_desc,
                     "tags": PERMANENT_TAGS,
                     "categoryId": PERMANENT_CATEGORY_ID,
                 },
             },
         ).execute()
-        print(f"[API] SEO applied (Category {PERMANENT_CATEGORY_ID}, {len(PERMANENT_TAGS)} tags).", flush=True)
+        print(f"[API] Category {PERMANENT_CATEGORY_ID} (Entertainment) + {len(PERMANENT_TAGS)} tags applied.", flush=True)
     except HttpError as exc:
-        print(f"[API] SEO update skipped ({exc})", flush=True)
+        print(f"[API] Video metadata update skipped ({exc})", flush=True)
 
     # Bind to reusable RTMP stream
     youtube.liveBroadcasts().bind(
@@ -311,18 +346,21 @@ def create_and_bind_broadcast(youtube, stream_id: str) -> str:
         streamId=stream_id,
     ).execute()
 
-    # Upload permanent thumbnail
-    if UPLOAD_THUMBNAILS and THUMBNAIL_FILE.exists():
+    # Upload matching original thumbnail (fallback to permanent 24/7 thumbnail)
+    chosen_thumb = thumbnail_path if (thumbnail_path and thumbnail_path.exists()) else (
+        FALLBACK_THUMBNAIL if FALLBACK_THUMBNAIL.exists() else None
+    )
+    if UPLOAD_THUMBNAILS and chosen_thumb:
         try:
             youtube.thumbnails().set(
                 videoId=broadcast_id,
-                media_body=MediaFileUpload(str(THUMBNAIL_FILE), mimetype="image/jpeg"),
+                media_body=MediaFileUpload(str(chosen_thumb), mimetype="image/jpeg"),
             ).execute()
-            print(f"[API] Thumbnail uploaded: {THUMBNAIL_FILE}", flush=True)
+            print(f"[API] Thumbnail uploaded: {chosen_thumb}", flush=True)
         except HttpError as exc:
             print(f"[API] Thumbnail upload skipped ({exc})", flush=True)
 
-    print(f"[API] Fresh broadcast ready: https://www.youtube.com/watch?v={broadcast_id}", flush=True)
+    print(f"[API] Fresh broadcast ready: https://www.youtube.com/watch?v={broadcast_id} | {safe_title}", flush=True)
     return broadcast_id
 
 
@@ -409,7 +447,6 @@ def build_playlist_file(videos: List[Path], target: Path) -> None:
     shuffled = list(videos)
     random.shuffle(shuffled)
     lines = []
-    # Repeat list multiple times so a single concat run comfortably spans the whole slot
     for _ in range(4):
         for v in shuffled:
             escaped = str(v.resolve()).replace("'", "'\\''")
@@ -418,50 +455,69 @@ def build_playlist_file(videos: List[Path], target: Path) -> None:
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def stream_loop(videos: List[Path], rtmp_url: str) -> None:
-    """Push continuous RTMP stream with 5s auto-reconnect loop until runtime expires."""
+def _run_ffmpeg_until_done(cmd: List[str], label: str) -> None:
+    while not _stop_requested:
+        rem = _remaining_seconds()
+        if rem is not None and rem < 60:
+            print(f"[Slot] Remaining runtime {int(rem)}s < 60s; ending slot cleanly.", flush=True)
+            return
+
+        print(f"[FFmpeg] Starting {label}...", flush=True)
+        proc = subprocess.Popen(cmd)
+        try:
+            while proc.poll() is None:
+                rem = _remaining_seconds()
+                if _stop_requested or (rem is not None and rem <= 0):
+                    print("[FFmpeg] Stopping stream cleanly...", flush=True)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    return
+                time.sleep(2)
+            print(f"[FFmpeg] Exited with code {proc.returncode}.", flush=True)
+        except KeyboardInterrupt:
+            proc.terminate()
+            raise
+
+        if _stop_requested:
+            return
+        _sleep_interruptible(RECONNECT_DELAY_SECONDS, "Auto-reconnecting FFmpeg")
+
+
+def stream_single_video_loop(video_path: Path, rtmp_url: str) -> None:
+    """Loop ONE normalized MP4 seamlessly for the entire ~5h40m slot."""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-re",
+        "-fflags", "+genpts",
+        "-stream_loop", "-1",
+        "-i", str(video_path.resolve()),
+        "-c", "copy",
+        "-rw_timeout", "15000000",
+        "-f", "flv",
+        rtmp_url,
+    ]
+    _run_ffmpeg_until_done(cmd, f"single-video loop ({video_path.name}, -c copy)")
+
+
+def stream_all_shuffle_loop(videos: List[Path], rtmp_url: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         playlist_path = Path(tmp) / "playlist.txt"
-        while not _stop_requested:
-            rem = _remaining_seconds()
-            if rem is not None and rem < 60:
-                print(f"[Slot] Remaining runtime {int(rem)}s < 60s; ending slot cleanly.", flush=True)
-                return
-
-            build_playlist_file(videos, playlist_path)
-            cmd = [
-                "ffmpeg", "-hide_banner", "-loglevel", "warning",
-                "-re",
-                "-fflags", "+genpts",
-                "-f", "concat", "-safe", "0",
-                "-i", str(playlist_path),
-                "-c", "copy",
-                "-rw_timeout", "15000000",
-                "-f", "flv",
-                rtmp_url,
-            ]
-            print(f"[FFmpeg] Starting stream ({len(videos)} videos shuffled, -c copy)...", flush=True)
-            proc = subprocess.Popen(cmd)
-            try:
-                while proc.poll() is None:
-                    rem = _remaining_seconds()
-                    if _stop_requested or (rem is not None and rem <= 0):
-                        print("[FFmpeg] Stopping stream cleanly...", flush=True)
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        return
-                    time.sleep(2)
-                print(f"[FFmpeg] Exited with code {proc.returncode}.", flush=True)
-            except KeyboardInterrupt:
-                proc.terminate()
-                raise
-
-            if _stop_requested:
-                return
-            _sleep_interruptible(RECONNECT_DELAY_SECONDS, "Auto-reconnecting FFmpeg")
+        build_playlist_file(videos, playlist_path)
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "warning",
+            "-re",
+            "-fflags", "+genpts",
+            "-f", "concat", "-safe", "0",
+            "-i", str(playlist_path),
+            "-c", "copy",
+            "-rw_timeout", "15000000",
+            "-f", "flv",
+            rtmp_url,
+        ]
+        _run_ffmpeg_until_done(cmd, f"all-shuffle loop ({len(videos)} videos, -c copy)")
 
 
 def main() -> None:
@@ -495,11 +551,52 @@ def main() -> None:
         return
 
     stream_id, rtmp_url = get_or_create_stream(youtube)
-    broadcast_id = create_and_bind_broadcast(youtube, stream_id)
-    try:
-        stream_loop(videos, rtmp_url)
-    finally:
-        complete_broadcast(youtube, broadcast_id)
+
+    if SLOT_MODE == "single_video":
+        available_by_name = {p.name: p for p in videos}
+        catalog = [
+            item for item in load_catalog()
+            if str(item.get("mp4", "")) in available_by_name
+        ]
+        if not catalog:
+            print("[Catalog] No matching catalog entries found; falling back to raw filename order.", flush=True)
+            catalog = [
+                {"id": p.stem, "mp4": p.name, "thumb": "", "title": p.stem, "description": ""}
+                for p in videos
+            ]
+
+        idx = find_next_video_index(youtube, len(catalog))
+        item = catalog[idx]
+        mp4_path = available_by_name[str(item["mp4"])]
+        thumb_name = str(item.get("thumb") or "").strip()
+        thumb_path = (META_DIR / thumb_name) if thumb_name else None
+        raw_title = str(item.get("title") or mp4_path.stem).strip()
+        raw_desc = str(item.get("description") or "").strip()
+        if not raw_desc:
+            raw_desc = f"World Mysteries Hindi (@worldmysterieshindi) — {raw_title}"
+        marker = f"\n\n[WMH_IDX:{idx}]"
+        final_desc = f"{raw_desc[:4850]}{marker}"
+
+        print(
+            f"[Slot] Mode=single_video | Index {idx + 1}/{len(catalog)} | "
+            f"Video={mp4_path.name} | Thumb={thumb_path}",
+            flush=True,
+        )
+        broadcast_id = create_and_bind_broadcast(youtube, stream_id, raw_title, final_desc, thumb_path)
+        try:
+            stream_single_video_loop(mp4_path, rtmp_url)
+        finally:
+            complete_broadcast(youtube, broadcast_id)
+    else:
+        desc = (
+            "🔴 24/7 LIVE: रहस्यों की दुनिया — World Mysteries Hindi (@worldmysterieshindi)\n\n"
+            "#WorldMysteriesHindi #UnsolvedMysteries #HindiDocumentary #24x7Live"
+        )
+        broadcast_id = create_and_bind_broadcast(youtube, stream_id, PERMANENT_TITLE, desc, FALLBACK_THUMBNAIL)
+        try:
+            stream_all_shuffle_loop(videos, rtmp_url)
+        finally:
+            complete_broadcast(youtube, broadcast_id)
 
 
 if __name__ == "__main__":
