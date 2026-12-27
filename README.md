@@ -1,29 +1,37 @@
-# World Mysteries Hindi — GitHub Actions Auto Live Streamer (No Card Required)
+# WMH Stream — GitHub Actions Automated YouTube Live Streamer
 
-Ye repo aapke channel (`@worldmysterieshindi`) ki saari public videos + `extra_urls.txt` ki unlisted video ko **GitHub Actions** par **bina PC on rakhe, bina credit card ke** stream karne ke liye taiyar hai.
+Automated Python & GitHub Actions scheduler that rotates public videos (and optional unlisted URLs from `extra_urls.txt`) from a YouTube channel into live broadcasts with quota protection and automatic clean shutdown.
 
-## Kaise kaam karta hai
-1. Din mein 4 baar (`00:00, 06:00, 12:00, 18:00 UTC`) automatic **5.5 ghante ke slot** mein chalta hai (GitHub ki 6 hr limit ke andar).
-2. Har video ke liye **NAYI YouTube Live Broadcast** (original title + description + thumbnail) banata hai.
-3. Video poori chalne ke baad broadcast ko cleanly **END** karta hai (public VOD replay = watch hours safe!).
-4. Daily quota guard (`45 broadcasts/day` max with thumbnails = ~`9,000 / 10,000` free units/day).
+## Features
 
-## Setup (sirf 1 baar)
-1. **Local login se `token.json` banayein:**
+- Scheduled 5.5-hour slots running 4x daily (`00:00`, `06:00`, `12:00`, `18:00 UTC`) within GitHub Actions' 6-hour limit
+- Automatically creates a new YouTube Live Broadcast per video with original title, description, and thumbnail
+- Cleanly ends broadcasts after playback so public VOD replays are preserved
+- Built-in daily YouTube API quota guard (max 45 broadcasts/day, ~9,000 / 10,000 free units/day)
+
+## Quick Setup
+
+1. Install dependencies & generate `token.json` locally:
    ```bash
    pip install -r requirements.txt
    python auto_live_streamer.py
    ```
-   *(Browser mein Google login poora hote hi `token.json` ban jayegi — phir Ctrl+C se band kar sakte hain.)*
-2. **GitHub Secrets add karein:**
-   `Repo -> Settings -> Secrets and variables -> Actions -> New repository secret`:
-   - `YT_CLIENT_SECRET_JSON` = `client_secret.json` ka poora content
-   - `YT_TOKEN_JSON` = `token.json` ka poora content
-3. **Actions tab -> WMH Auto Live Stream -> Run workflow** dabakar test karein!
-   *(Iske baad ye schedule ke hisaab se apne aap chalta rahega.)*
+   Complete the Google OAuth flow in your browser to generate `token.json`, then press `Ctrl+C`.
 
-## Files
-- `.github/workflows/auto_stream.yml` — GitHub Actions scheduler (5.5-hr slots, 4x/day).
-- `auto_live_streamer.py` — YouTube Data API v3 + `yt-dlp` + `ffmpeg` rotator.
-- `extra_urls.txt` — Unlisted 45-min video ka URL yahan paste karein.
-- `requirements.txt` — Python dependencies.
+2. Add GitHub Actions Secrets (`Settings -> Secrets and variables -> Actions -> New repository secret`):
+   - `YT_CLIENT_SECRET_JSON`: Contents of your `client_secret.json`
+   - `YT_TOKEN_JSON`: Contents of your `token.json`
+
+3. Run the workflow from the **Actions** tab (`WMH Auto Live Stream -> Run workflow`) to verify. Subsequent runs happen automatically on schedule.
+
+## Repository Structure
+
+- `.github/workflows/auto_stream.yml` — GitHub Actions scheduler (5.5-hour slots, 4x/day)
+- `auto_live_streamer.py` — YouTube Data API v3 + `yt-dlp` + `ffmpeg` rotator
+- `stream_wmh.sh` — Stream execution helper script
+- `extra_urls.txt` — Optional unlisted video URLs
+- `requirements.txt` — Python dependencies
+
+## License
+
+Licensed under the [MIT License](LICENSE).
