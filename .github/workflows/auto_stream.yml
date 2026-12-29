@@ -89,8 +89,8 @@ jobs:
 
       - name: Run YouTube Data API live broadcast
         env:
-          MAX_RUNTIME_MINUTES: "340"
-          PRE_STREAM_DELAY_SECONDS: "30"
+          MAX_RUNTIME_MINUTES: "338"
+          PRE_STREAM_DELAY_SECONDS: "300"
           RECONNECT_DELAY_SECONDS: "5"
           UPLOAD_THUMBNAILS: "true"
           NORM_DIR: videos_norm
