@@ -96,7 +96,7 @@ PRE_STREAM_DELAY_SECONDS = int(os.getenv("PRE_STREAM_DELAY_SECONDS", "30"))
 RECONNECT_DELAY_SECONDS = int(os.getenv("RECONNECT_DELAY_SECONDS", "5"))
 UPLOAD_THUMBNAILS = os.getenv("UPLOAD_THUMBNAILS", "true").lower() not in ("0", "false", "no")
 
-IDX_MARKER_RE = re.compile(r"\[WMH_IDX:(\d+)\]")
+IDX_MARKER_RE = re.compile(r"\[WMH_REV_IDX:(\d+)\]")
 START_TIME = time.monotonic()
 _stop_requested = False
 
@@ -258,10 +258,18 @@ def load_catalog() -> List[Dict[str, object]]:
     return []
 
 
-def find_next_video_index(youtube, available_count: int) -> int:
-    """Read last [WMH_IDX:NN] marker from recent YouTube broadcasts; advance +1 mod N."""
+def find_next_video_index(youtube, catalog: List[Dict[str, object]]) -> int:
+    """Bulletproof next-video picker:
+    1) Reads [WMH_IDX:NN] marker from the newest YouTube broadcast description.
+    2) Falls back to matching the newest broadcast's title against catalog titles.
+    3) Hard guard: never picks the exact same title as the immediately preceding broadcast.
+    """
+    available_count = len(catalog)
     if available_count <= 0:
         return 0
+
+    latest_title = ""
+    chosen_idx: Optional[int] = None
     try:
         resp = youtube.liveBroadcasts().list(
             part="id,snippet",
@@ -270,20 +278,59 @@ def find_next_video_index(youtube, available_count: int) -> int:
             maxResults=15,
         ).execute()
         items = resp.get("items", [])
-        # Sort newest first by publishedAt
         items.sort(key=lambda it: it.get("snippet", {}).get("publishedAt", ""), reverse=True)
+        if items:
+            latest_title = (items[0].get("snippet", {}).get("title") or "").strip()
+
+        # Pass 1: exact [WMH_IDX:NN] marker on newest broadcast(s)
         for item in items:
             desc = item.get("snippet", {}).get("description", "") or ""
             m = IDX_MARKER_RE.search(desc)
             if m:
                 last_idx = int(m.group(1))
-                next_idx = (last_idx + 1) % available_count
-                print(f"[Rotation] Last broadcast used index {last_idx} -> next index {next_idx}", flush=True)
-                return next_idx
+                chosen_idx = (last_idx + 1) % available_count
+                print(
+                    f"[Rotation] Marker [WMH_REV_IDX:{last_idx}] found on {item['id']} -> next index {chosen_idx}",
+                    flush=True,
+                )
+                break
+
+        # Pass 2: title match fallback ONLY if latest broadcast is not from legacy [WMH_IDX:] rotation
+        if chosen_idx is None and latest_title and items:
+            latest_desc = (items[0].get("snippet", {}).get("description") or "")
+            if "[WMH_IDX:" in latest_desc:
+                print("[Rotation] Latest broadcast uses legacy [WMH_IDX:] marker; starting new order at index 0.", flush=True)
+                chosen_idx = 0
+            else:
+                norm_latest = latest_title.lower().strip()
+                for i, entry in enumerate(catalog):
+                    cand_title = str(entry.get("title") or "").strip()[:100].lower()
+                    if cand_title and cand_title == norm_latest:
+                        chosen_idx = (i + 1) % available_count
+                        print(
+                            f"[Rotation] Matched latest title '{latest_title}' to index {i} -> next index {chosen_idx}",
+                            flush=True,
+                        )
+                        break
     except HttpError as exc:
-        print(f"[Rotation] Could not read previous broadcast index ({exc}); starting at 0.", flush=True)
-    print("[Rotation] No previous [WMH_IDX] marker found; starting at index 0.", flush=True)
-    return 0
+        print(f"[Rotation] Could not read previous broadcasts ({exc}); starting at 0.", flush=True)
+
+    if chosen_idx is None:
+        chosen_idx = 0
+        print("[Rotation] No marker or title match found; starting at index 0.", flush=True)
+
+    # Pass 3: hard never-repeat-previous-video guard
+    if latest_title and available_count > 1:
+        cand = str(catalog[chosen_idx].get("title") or "").strip()[:100].lower()
+        if cand == latest_title.lower().strip():
+            bumped = (chosen_idx + 1) % available_count
+            print(
+                f"[Rotation] Guard prevented repeating '{latest_title}'; bumped {chosen_idx} -> {bumped}",
+                flush=True,
+            )
+            chosen_idx = bumped
+
+    return chosen_idx
 
 
 def create_and_bind_broadcast(
@@ -372,7 +419,7 @@ def complete_broadcast(youtube, broadcast_id: str) -> None:
             part="id,status",
         ).execute()
         print(f"[API] Broadcast completed cleanly: {broadcast_id}", flush=True)
-    except HttpError as exc:
+    except Exception as exc:
         print(f"[API] Complete transition note ({exc}); enableAutoStop will close it.", flush=True)
 
 
@@ -565,7 +612,7 @@ def main() -> None:
                 for p in videos
             ]
 
-        idx = find_next_video_index(youtube, len(catalog))
+        idx = find_next_video_index(youtube, catalog)
         item = catalog[idx]
         mp4_path = available_by_name[str(item["mp4"])]
         thumb_name = str(item.get("thumb") or "").strip()
@@ -574,7 +621,7 @@ def main() -> None:
         raw_desc = str(item.get("description") or "").strip()
         if not raw_desc:
             raw_desc = f"World Mysteries Hindi (@worldmysterieshindi) — {raw_title}"
-        marker = f"\n\n[WMH_IDX:{idx}]"
+        marker = f"\n\n[WMH_REV_IDX:{idx}]"
         final_desc = f"{raw_desc[:4850]}{marker}"
 
         print(
