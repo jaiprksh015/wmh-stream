@@ -93,6 +93,7 @@ jobs:
           PRE_STREAM_DELAY_SECONDS: "300"
           RECONNECT_DELAY_SECONDS: "5"
           UPLOAD_THUMBNAILS: "true"
+          ENABLE_VERTICAL_LIVE: "true"
           NORM_DIR: videos_norm
           RAW_DIR: work/raw
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
