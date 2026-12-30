@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -54,6 +55,8 @@ RELEASE_TAG = os.getenv("RELEASE_TAG", "videos-v1")
 CLIENT_SECRET_FILE = Path("client_secret.json")
 TOKEN_FILE = Path("token.json")
 STREAM_CACHE_FILE = Path("yt_stream_cache.json")
+VERTICAL_STREAM_CACHE_FILE = Path("yt_stream_vertical_cache.json")
+ENABLE_VERTICAL_LIVE = os.getenv("ENABLE_VERTICAL_LIVE", "false").lower() not in ("0", "false", "no")
 CATALOG_FILE = Path(os.getenv("CATALOG_FILE", "catalog.json"))
 META_DIR = Path(os.getenv("META_DIR", "meta_to_upload"))
 FALLBACK_THUMBNAIL = Path(os.getenv("THUMBNAIL_FILE", "wmh_24x7_thumbnail.jpg"))
@@ -189,11 +192,16 @@ def get_youtube_client(interactive: bool = False):
     return yt
 
 
-def get_or_create_stream(youtube) -> Tuple[str, str]:
+def get_or_create_stream(
+    youtube,
+    stream_title: str = "WMH Auto Stream Ingestion",
+    cache_file: Path = STREAM_CACHE_FILE,
+    resolution: str = "1080p",
+) -> Tuple[str, str]:
     """Reuse a single persistent RTMP liveStream resource for API mode."""
-    if STREAM_CACHE_FILE.exists():
+    if cache_file.exists():
         try:
-            data = json.loads(STREAM_CACHE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
             if data.get("stream_id") and data.get("rtmp_url"):
                 return str(data["stream_id"]), str(data["rtmp_url"])
         except Exception:
@@ -206,15 +214,15 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
             maxResults=50,
         ).execute()
         for s in existing.get("items", []):
-            if s.get("snippet", {}).get("title") == "WMH Auto Stream Ingestion":
+            if s.get("snippet", {}).get("title") == stream_title:
                 ing = s["cdn"]["ingestionInfo"]
                 rtmp_url = f"{ing['ingestionAddress'].rstrip('/')}/{ing['streamName']}"
                 stream_id = s["id"]
-                STREAM_CACHE_FILE.write_text(
+                cache_file.write_text(
                     json.dumps({"stream_id": stream_id, "rtmp_url": rtmp_url}, indent=2),
                     encoding="utf-8",
                 )
-                print(f"[API] Reusing existing stream: {stream_id}", flush=True)
+                print(f"[API] Reusing existing stream ({stream_title}): {stream_id}", flush=True)
                 return stream_id, rtmp_url
     except HttpError as exc:
         print(f"[API] Could not list existing streams ({exc}); creating new one.", flush=True)
@@ -223,13 +231,13 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
         part="snippet,cdn,contentDetails",
         body={
             "snippet": {
-                "title": "WMH Auto Stream Ingestion",
-                "description": "Reusable 1080p RTMP ingestion stream for World Mysteries Hindi",
+                "title": stream_title,
+                "description": f"Reusable {resolution} RTMP ingestion stream for World Mysteries Hindi",
             },
             "cdn": {
                 "frameRate": "30fps",
                 "ingestionType": "rtmp",
-                "resolution": "1080p",
+                "resolution": resolution,
             },
             "contentDetails": {"isReusable": True},
         },
@@ -237,11 +245,11 @@ def get_or_create_stream(youtube) -> Tuple[str, str]:
     stream_id = resp["id"]
     ing = resp["cdn"]["ingestionInfo"]
     rtmp_url = f"{ing['ingestionAddress'].rstrip('/')}/{ing['streamName']}"
-    STREAM_CACHE_FILE.write_text(
+    cache_file.write_text(
         json.dumps({"stream_id": stream_id, "rtmp_url": rtmp_url}, indent=2),
         encoding="utf-8",
     )
-    print(f"[API] Created reusable stream: {stream_id}", flush=True)
+    print(f"[API] Created reusable stream ({stream_title}): {stream_id}", flush=True)
     return stream_id, rtmp_url
 
 
@@ -533,20 +541,62 @@ def _run_ffmpeg_until_done(cmd: List[str], label: str) -> None:
         _sleep_interruptible(RECONNECT_DELAY_SECONDS, "Auto-reconnecting FFmpeg")
 
 
-def stream_single_video_loop(video_path: Path, rtmp_url: str) -> None:
-    """Loop ONE normalized MP4 seamlessly for the entire ~5h40m slot."""
-    cmd = [
+def stream_single_video_loop(video_path: Path, rtmp_url: str, vertical_rtmp_url: Optional[str] = None) -> None:
+    """Loop ONE normalized MP4 seamlessly for the entire slot (optionally dual 16:9 + 9:16)."""
+    src = str(video_path.resolve())
+    h_cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
         "-re",
         "-fflags", "+genpts",
         "-stream_loop", "-1",
-        "-i", str(video_path.resolve()),
+        "-i", src,
         "-c", "copy",
         "-rw_timeout", "15000000",
         "-f", "flv",
         rtmp_url,
     ]
-    _run_ffmpeg_until_done(cmd, f"single-video loop ({video_path.name}, -c copy)")
+    if not vertical_rtmp_url:
+        _run_ffmpeg_until_done(h_cmd, f"single-video 16:9 loop ({video_path.name}, -c copy)")
+        return
+
+    # 9:16 vertical HD (720x1280) with blurred background & centered 16:9 video (fast on free runners)
+    v_filter = (
+        "[0:v]split=2[bg][fg];"
+        "[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=10:2[bg2];"
+        "[fg]scale=720:-2[fg2];"
+        "[bg2][fg2]overlay=(W-w)/2:(H-h)/2,format=yuv420p[outv]"
+    )
+    v_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-re",
+        "-fflags", "+genpts",
+        "-stream_loop", "-1",
+        "-i", src,
+        "-filter_complex", v_filter,
+        "-map", "[outv]",
+        "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "main",
+        "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+        "-g", "60", "-keyint_min", "60", "-r", "30",
+        "-c:a", "copy",
+        "-rw_timeout", "15000000",
+        "-f", "flv",
+        vertical_rtmp_url,
+    ]
+    t_h = threading.Thread(
+        target=_run_ffmpeg_until_done,
+        args=(h_cmd, f"horizontal 16:9 loop ({video_path.name}, -c copy)"),
+        daemon=False,
+    )
+    t_v = threading.Thread(
+        target=_run_ffmpeg_until_done,
+        args=(v_cmd, f"vertical 9:16 loop ({video_path.name}, 720x1280 ultrafast)"),
+        daemon=False,
+    )
+    t_h.start()
+    t_v.start()
+    t_h.join()
+    t_v.join()
 
 
 def stream_all_shuffle_loop(videos: List[Path], rtmp_url: str) -> None:
@@ -626,14 +676,39 @@ def main() -> None:
 
         print(
             f"[Slot] Mode=single_video | Index {idx + 1}/{len(catalog)} | "
-            f"Video={mp4_path.name} | Thumb={thumb_path}",
+            f"Video={mp4_path.name} | Thumb={thumb_path} | DualVertical={ENABLE_VERTICAL_LIVE}",
             flush=True,
         )
         broadcast_id = create_and_bind_broadcast(youtube, stream_id, raw_title, final_desc, thumb_path)
+        v_broadcast_id: Optional[str] = None
+        v_rtmp_url: Optional[str] = None
+        if ENABLE_VERTICAL_LIVE:
+            try:
+                v_stream_id, v_rtmp_url = get_or_create_stream(
+                    youtube,
+                    stream_title="WMH Auto Stream Ingestion Vertical",
+                    cache_file=VERTICAL_STREAM_CACHE_FILE,
+                    resolution="720p",
+                )
+                v_suffix = " #Shorts"
+                v_title = (
+                    raw_title[: (100 - len(v_suffix))].rstrip() + v_suffix
+                    if len(raw_title) + len(v_suffix) > 100
+                    else raw_title + v_suffix
+                )
+                # No [WMH_REV_IDX:] marker on vertical copy so rotation stays locked to horizontal
+                v_desc = f"{raw_desc[:4850]}\n\n#Shorts #WorldMysteriesHindi #HindiMysteryLive"
+                v_broadcast_id = create_and_bind_broadcast(youtube, v_stream_id, v_title, v_desc, thumb_path)
+            except Exception as exc:
+                print(f"[Vertical] Setup failed ({exc}); continuing with horizontal live only.", flush=True)
+                v_broadcast_id = None
+                v_rtmp_url = None
         try:
-            stream_single_video_loop(mp4_path, rtmp_url)
+            stream_single_video_loop(mp4_path, rtmp_url, v_rtmp_url)
         finally:
             complete_broadcast(youtube, broadcast_id)
+            if v_broadcast_id:
+                complete_broadcast(youtube, v_broadcast_id)
     else:
         desc = (
             "🔴 24/7 LIVE: रहस्यों की दुनिया — World Mysteries Hindi (@worldmysterieshindi)\n\n"
