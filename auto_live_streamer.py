@@ -58,6 +58,9 @@ STREAM_CACHE_FILE = Path("yt_stream_cache.json")
 VERTICAL_STREAM_CACHE_FILE = Path("yt_stream_vertical_cache.json")
 ENABLE_VERTICAL_LIVE = os.getenv("ENABLE_VERTICAL_LIVE", "false").lower() not in ("0", "false", "no")
 CATALOG_FILE = Path(os.getenv("CATALOG_FILE", "catalog.json"))
+SHORTS_CATALOG_FILE = Path(os.getenv("SHORTS_CATALOG_FILE", "shorts_catalog.json"))
+SHORTS_DIR = Path(os.getenv("SHORTS_DIR", "shorts"))
+SHORTS_NORM_DIR = Path(os.getenv("SHORTS_NORM_DIR", "shorts_norm"))
 META_DIR = Path(os.getenv("META_DIR", "meta_to_upload"))
 FALLBACK_THUMBNAIL = Path(os.getenv("THUMBNAIL_FILE", "wmh_24x7_thumbnail.jpg"))
 
@@ -100,6 +103,7 @@ RECONNECT_DELAY_SECONDS = int(os.getenv("RECONNECT_DELAY_SECONDS", "5"))
 UPLOAD_THUMBNAILS = os.getenv("UPLOAD_THUMBNAILS", "true").lower() not in ("0", "false", "no")
 
 IDX_MARKER_RE = re.compile(r"\[WMH_REV_IDX:(\d+)\]")
+SHORT_IDX_MARKER_RE = re.compile(r"\[WMH_SHORT_IDX:(\d+)\]")
 START_TIME = time.monotonic()
 _stop_requested = False
 
@@ -541,6 +545,114 @@ def _run_ffmpeg_until_done(cmd: List[str], label: str) -> None:
         _sleep_interruptible(RECONNECT_DELAY_SECONDS, "Auto-reconnecting FFmpeg")
 
 
+def load_shorts_catalog() -> List[Dict[str, object]]:
+    if not SHORTS_CATALOG_FILE.exists():
+        return []
+    try:
+        data = json.loads(SHORTS_CATALOG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return data
+    except Exception as exc:
+        print(f"[Shorts] Failed to parse {SHORTS_CATALOG_FILE}: {exc}", flush=True)
+    return []
+
+
+def find_next_short_index(youtube, available_count: int) -> int:
+    if available_count <= 0:
+        return 0
+    try:
+        resp = youtube.liveBroadcasts().list(
+            part="id,snippet",
+            broadcastType="all",
+            mine=True,
+            maxResults=25,
+        ).execute()
+        items = resp.get("items", [])
+        items.sort(key=lambda it: it.get("snippet", {}).get("publishedAt", ""), reverse=True)
+        for item in items:
+            desc = item.get("snippet", {}).get("description", "") or ""
+            m = SHORT_IDX_MARKER_RE.search(desc)
+            if m:
+                last_idx = int(m.group(1))
+                nxt = (last_idx + 1) % available_count
+                print(f"[ShortsRotation] Marker [WMH_SHORT_IDX:{last_idx}] -> next index {nxt}", flush=True)
+                return nxt
+    except HttpError as exc:
+        print(f"[ShortsRotation] Could not read previous short index ({exc}); starting at 0.", flush=True)
+    print("[ShortsRotation] No previous [WMH_SHORT_IDX] marker found; starting at index 0.", flush=True)
+    return 0
+
+
+def ensure_normalized_short(mp4_name: str) -> Optional[Path]:
+    """Normalize ONE vertical Short (720x1280 30fps H.264/AAC) into shorts_norm/ for -c copy streaming."""
+    src = SHORTS_DIR / mp4_name
+    if not src.exists():
+        print(f"[Shorts] Source missing: {src}", flush=True)
+        return None
+    SHORTS_NORM_DIR.mkdir(parents=True, exist_ok=True)
+    out = SHORTS_NORM_DIR / mp4_name
+    if out.exists() and out.stat().st_size > 100_000:
+        return out
+    tmp = SHORTS_NORM_DIR / f".tmp_{mp4_name}"
+    print(f"[Shorts] Normalizing {mp4_name} -> 720x1280 30fps H.264/AAC...", flush=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-i", str(src),
+            "-vf", "scale=720:1280:force_original_aspect_ratio=decrease,"
+                   "pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-profile:v", "main",
+            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
+            "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+            "-movflags", "+faststart",
+            str(tmp),
+        ],
+        check=True,
+    )
+    tmp.replace(out)
+    return out
+
+
+def stream_dual_loops(
+    h_video_path: Path,
+    h_rtmp_url: str,
+    v_short_path: Optional[Path] = None,
+    v_rtmp_url: Optional[str] = None,
+) -> None:
+    """Loop horizontal 16:9 long video AND vertical 9:16 Short simultaneously with -c copy."""
+    h_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-re", "-fflags", "+genpts", "-stream_loop", "-1",
+        "-i", str(h_video_path.resolve()),
+        "-c", "copy", "-rw_timeout", "15000000", "-f", "flv", h_rtmp_url,
+    ]
+    if not (v_short_path and v_rtmp_url):
+        _run_ffmpeg_until_done(h_cmd, f"horizontal 16:9 loop ({h_video_path.name}, -c copy)")
+        return
+
+    v_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "warning",
+        "-re", "-fflags", "+genpts", "-stream_loop", "-1",
+        "-i", str(v_short_path.resolve()),
+        "-c", "copy", "-rw_timeout", "15000000", "-f", "flv", v_rtmp_url,
+    ]
+    t_h = threading.Thread(
+        target=_run_ffmpeg_until_done,
+        args=(h_cmd, f"horizontal 16:9 loop ({h_video_path.name}, -c copy)"),
+        daemon=False,
+    )
+    t_v = threading.Thread(
+        target=_run_ffmpeg_until_done,
+        args=(v_cmd, f"vertical 9:16 Short loop ({v_short_path.name}, -c copy)"),
+        daemon=False,
+    )
+    t_h.start()
+    t_v.start()
+    t_h.join()
+    t_v.join()
+
+
 def stream_single_video_loop(video_path: Path, rtmp_url: str, vertical_rtmp_url: Optional[str] = None) -> None:
     """Loop ONE normalized MP4 seamlessly for the entire slot (optionally dual 16:9 + 9:16)."""
     src = str(video_path.resolve())
@@ -682,29 +794,44 @@ def main() -> None:
         broadcast_id = create_and_bind_broadcast(youtube, stream_id, raw_title, final_desc, thumb_path)
         v_broadcast_id: Optional[str] = None
         v_rtmp_url: Optional[str] = None
+        v_short_path: Optional[Path] = None
         if ENABLE_VERTICAL_LIVE:
             try:
-                v_stream_id, v_rtmp_url = get_or_create_stream(
-                    youtube,
-                    stream_title="WMH Auto Stream Ingestion Vertical",
-                    cache_file=VERTICAL_STREAM_CACHE_FILE,
-                    resolution="720p",
-                )
-                v_suffix = " #Shorts"
-                v_title = (
-                    raw_title[: (100 - len(v_suffix))].rstrip() + v_suffix
-                    if len(raw_title) + len(v_suffix) > 100
-                    else raw_title + v_suffix
-                )
-                # No [WMH_REV_IDX:] marker on vertical copy so rotation stays locked to horizontal
-                v_desc = f"{raw_desc[:4850]}\n\n#Shorts #WorldMysteriesHindi #HindiMysteryLive"
-                v_broadcast_id = create_and_bind_broadcast(youtube, v_stream_id, v_title, v_desc, thumb_path)
+                shorts_cat = load_shorts_catalog()
+                if shorts_cat:
+                    s_idx = find_next_short_index(youtube, len(shorts_cat))
+                    s_item = shorts_cat[s_idx]
+                    s_mp4 = str(s_item.get("mp4") or "")
+                    v_short_path = ensure_normalized_short(s_mp4)
+                    if v_short_path:
+                        v_stream_id, v_rtmp_url = get_or_create_stream(
+                            youtube,
+                            stream_title="WMH Auto Stream Ingestion Vertical",
+                            cache_file=VERTICAL_STREAM_CACHE_FILE,
+                            resolution="720p",
+                        )
+                        s_title = str(s_item.get("title") or v_short_path.stem).strip()
+                        if "#shorts" not in s_title.lower() and len(s_title) <= 92:
+                            s_title = f"{s_title} #Shorts"
+                        s_desc = (
+                            f"{s_title}\n\n"
+                            "World Mysteries Hindi (@worldmysterieshindi) — Vertical Live\n\n"
+                            f"#Shorts #WorldMysteriesHindi #HindiMysteryLive\n\n[WMH_SHORT_IDX:{s_idx}]"
+                        )
+                        print(
+                            f"[Vertical] Short {s_idx + 1}/{len(shorts_cat)} | File={s_mp4} | Title={s_title}",
+                            flush=True,
+                        )
+                        v_broadcast_id = create_and_bind_broadcast(youtube, v_stream_id, s_title, s_desc, None)
+                else:
+                    print("[Vertical] shorts_catalog.json missing/empty; skipping vertical Short live.", flush=True)
             except Exception as exc:
                 print(f"[Vertical] Setup failed ({exc}); continuing with horizontal live only.", flush=True)
                 v_broadcast_id = None
                 v_rtmp_url = None
+                v_short_path = None
         try:
-            stream_single_video_loop(mp4_path, rtmp_url, v_rtmp_url)
+            stream_dual_loops(mp4_path, rtmp_url, v_short_path, v_rtmp_url)
         finally:
             complete_broadcast(youtube, broadcast_id)
             if v_broadcast_id:
