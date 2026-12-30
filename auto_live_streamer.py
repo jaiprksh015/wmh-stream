@@ -351,6 +351,7 @@ def create_and_bind_broadcast(
     title: str,
     description: str,
     thumbnail_path: Optional[Path],
+    allow_fallback_thumb: bool = True,
 ) -> str:
     """Create a fresh YouTube liveBroadcast, apply SEO metadata + category + thumbnail, and bind."""
     safe_title = title.strip()[:100]
@@ -405,9 +406,11 @@ def create_and_bind_broadcast(
         streamId=stream_id,
     ).execute()
 
-    # Upload matching original thumbnail (fallback to permanent 24/7 thumbnail)
-    chosen_thumb = thumbnail_path if (thumbnail_path and thumbnail_path.exists()) else (
-        FALLBACK_THUMBNAIL if FALLBACK_THUMBNAIL.exists() else None
+    # Upload matching original thumbnail (only fall back to permanent banner when allowed)
+    chosen_thumb = (
+        thumbnail_path
+        if (thumbnail_path and thumbnail_path.exists())
+        else (FALLBACK_THUMBNAIL if (allow_fallback_thumb and FALLBACK_THUMBNAIL.exists()) else None)
     )
     if UPLOAD_THUMBNAILS and chosen_thumb:
         try:
@@ -822,7 +825,14 @@ def main() -> None:
                             f"[Vertical] Short {s_idx + 1}/{len(shorts_cat)} | File={s_mp4} | Title={s_title}",
                             flush=True,
                         )
-                        v_broadcast_id = create_and_bind_broadcast(youtube, v_stream_id, s_title, s_desc, None)
+                        v_broadcast_id = create_and_bind_broadcast(
+                            youtube,
+                            v_stream_id,
+                            s_title,
+                            s_desc,
+                            None,
+                            allow_fallback_thumb=False,
+                        )
                 else:
                     print("[Vertical] shorts_catalog.json missing/empty; skipping vertical Short live.", flush=True)
             except Exception as exc:
