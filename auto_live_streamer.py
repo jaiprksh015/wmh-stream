@@ -86,18 +86,77 @@ PRIVACY_STATUS = os.getenv("LIVE_PRIVACY", "public")
 PERMANENT_TAGS = [
     "World Mysteries Hindi",
     "रहस्यों की दुनिया",
-    "24/7 live",
+    "अनसुलझे रहस्य",
+    "हिंदी डॉक्यूमेंट्री",
+    "भारत के रहस्य",
+    "24/7 लाइव",
+    "mystery live stream",
     "unsolved mysteries in hindi",
     "hindi documentary",
     "indian mysteries",
-    "mystery live stream",
-    "unsolved cases india",
     "rahasya videos",
-    "hindi mystery channel",
     "live documentary hindi",
-    "unexplained mysteries",
-    "history mysteries in hindi",
+    "world mysteries live",
 ]
+
+
+def build_seo_tags(title: str, is_short: bool = False) -> List[str]:
+    """Combine topic-specific tags extracted from the video title with high-search Hindi tags (<=500 chars)."""
+    tags: List[str] = []
+    seen = set()
+
+    def _add(t: str) -> None:
+        cleaned = re.sub(r"[#\[\]|]+", " ", t).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)[:30].strip()
+        if not cleaned or len(cleaned) < 3:
+            return
+        key = cleaned.lower()
+        if key in seen:
+            return
+        if sum(len(x) + 1 for x in tags) + len(cleaned) > 460:
+            return
+        seen.add(key)
+        tags.append(cleaned)
+
+    for part in re.split(r"[|:\-—]+", title):
+        part = part.strip()
+        if 3 <= len(part) <= 30:
+            _add(part)
+        else:
+            words = [w for w in part.split() if len(w) >= 4]
+            if len(words) >= 2:
+                _add(" ".join(words[:3]))
+
+    if is_short:
+        for t in ("shorts live", "hindi shorts", "mystery shorts", "shorts"):
+            _add(t)
+
+    for t in PERMANENT_TAGS:
+        _add(t)
+    return tags
+
+
+def build_seo_description(raw_desc: str, title: str, marker: str, is_short: bool = False) -> str:
+    """Ensure every live has a rich, searchable Hindi + topic SEO description while preserving marker."""
+    body = (raw_desc or "").strip()
+    if len(body) < 120:
+        header = (
+            f"🔴 LIVE: {title}\n\n"
+            f"World Mysteries Hindi (@worldmysterieshindi) की {'Shorts वर्टिकल' if is_short else '24/7'} लाइव स्ट्रीम में आपका स्वागत है।\n"
+            "दुनिया और भारत के सबसे बड़े अनसुलझे रहस्यों, ऐतिहासिक घटनाओं, साइंस मिस्ट्रीज़ और चर्चित केस स्टडीज़ पर आधारित प्रस्तुति।\n\n"
+            "🔔 रोज़ नई रहस्यमयी वीडियो और लाइव के लिए सब्सक्राइब करें:\n"
+            "https://www.youtube.com/@worldmysterieshindi"
+        )
+        body = f"{header}\n\n{body}".strip() if body else header
+
+    footer = (
+        "\n\n#WorldMysteriesHindi #रहस्योंकीदुनिया #UnsolvedMysteries #HindiDocumentary "
+        "#IndianMysteries #LiveNow" + (" #Shorts #HindiShorts" if is_short else " #24x7Live")
+    )
+    if "#WorldMysteriesHindi" not in body:
+        body = f"{body}{footer}"
+    trimmed = body[: (4850 - len(marker))].rstrip()
+    return f"{trimmed}{marker}"
 
 MAX_RUNTIME_MINUTES = int(os.getenv("MAX_RUNTIME_MINUTES", "340"))
 PRE_STREAM_DELAY_SECONDS = int(os.getenv("PRE_STREAM_DELAY_SECONDS", "30"))
@@ -354,10 +413,12 @@ def create_and_bind_broadcast(
     description: str,
     thumbnail_path: Optional[Path],
     allow_fallback_thumb: bool = True,
+    tags: Optional[List[str]] = None,
 ) -> str:
     """Create a fresh YouTube liveBroadcast, apply SEO metadata + category + thumbnail, and bind."""
     safe_title = title.strip()[:100]
     safe_desc = description.strip()[:4900]
+    seo_tags = tags if tags else build_seo_tags(safe_title)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     broadcast = youtube.liveBroadcasts().insert(
@@ -398,7 +459,7 @@ def create_and_bind_broadcast(
                 "snippet": {
                     "title": safe_title,
                     "description": safe_desc,
-                    "tags": PERMANENT_TAGS,
+                    "tags": seo_tags,
                     "categoryId": PERMANENT_CATEGORY_ID,
                     "defaultLanguage": PERMANENT_LANGUAGE,
                     "defaultAudioLanguage": PERMANENT_LANGUAGE,
@@ -445,7 +506,7 @@ def create_and_bind_broadcast(
                     "snippet": {
                         "title": safe_title,
                         "description": safe_desc,
-                        "tags": PERMANENT_TAGS,
+                        "tags": seo_tags,
                         "categoryId": PERMANENT_CATEGORY_ID,
                         "defaultLanguage": PERMANENT_LANGUAGE,
                         "defaultAudioLanguage": PERMANENT_LANGUAGE,
@@ -843,14 +904,17 @@ def main() -> None:
         if not raw_desc:
             raw_desc = f"World Mysteries Hindi (@worldmysterieshindi) — {raw_title}"
         marker = f"\n\n[WMH_REV_IDX:{idx}]"
-        final_desc = f"{raw_desc[:4850]}{marker}"
+        final_desc = build_seo_description(raw_desc, raw_title, marker, is_short=False)
+        seo_tags = build_seo_tags(raw_title, is_short=False)
 
         print(
             f"[Slot] Mode=single_video | Index {idx + 1}/{len(catalog)} | "
-            f"Video={mp4_path.name} | Thumb={thumb_path} | DualVertical={ENABLE_VERTICAL_LIVE}",
+            f"Video={mp4_path.name} | Thumb={thumb_path} | Tags={len(seo_tags)} | DualVertical={ENABLE_VERTICAL_LIVE}",
             flush=True,
         )
-        broadcast_id = create_and_bind_broadcast(youtube, stream_id, raw_title, final_desc, thumb_path)
+        broadcast_id = create_and_bind_broadcast(
+            youtube, stream_id, raw_title, final_desc, thumb_path, tags=seo_tags
+        )
         v_broadcast_id: Optional[str] = None
         v_rtmp_url: Optional[str] = None
         v_short_path: Optional[Path] = None
@@ -872,13 +936,13 @@ def main() -> None:
                         s_title = str(s_item.get("title") or v_short_path.stem).strip()
                         if "#shorts" not in s_title.lower() and len(s_title) <= 92:
                             s_title = f"{s_title} #Shorts"
-                        s_desc = (
-                            f"{s_title}\n\n"
-                            "World Mysteries Hindi (@worldmysterieshindi) — Vertical Live\n\n"
-                            f"#Shorts #WorldMysteriesHindi #HindiMysteryLive\n\n[WMH_SHORT_IDX:{s_idx}]"
-                        )
+                        s_marker = f"\n\n[WMH_SHORT_IDX:{s_idx}]"
+                        s_raw_desc = str(s_item.get("description") or "").strip()
+                        s_desc = build_seo_description(s_raw_desc, s_title, s_marker, is_short=True)
+                        s_tags = build_seo_tags(s_title, is_short=True)
                         print(
-                            f"[Vertical] Short {s_idx + 1}/{len(shorts_cat)} | File={s_mp4} | Title={s_title}",
+                            f"[Vertical] Short {s_idx + 1}/{len(shorts_cat)} | File={s_mp4} | "
+                            f"Title={s_title} | Tags={len(s_tags)}",
                             flush=True,
                         )
                         v_broadcast_id = create_and_bind_broadcast(
@@ -888,6 +952,7 @@ def main() -> None:
                             s_desc,
                             None,
                             allow_fallback_thumb=False,
+                            tags=s_tags,
                         )
                 else:
                     print("[Vertical] shorts_catalog.json missing/empty; skipping vertical Short live.", flush=True)
