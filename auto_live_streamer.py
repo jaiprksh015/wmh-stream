@@ -78,7 +78,9 @@ PERMANENT_TITLE = os.getenv(
     "LIVE_TITLE",
     "24/7 LIVE: रहस्यों की दुनिया | दुनिया के अनसुलझे रहस्य | World Mysteries Hindi",
 )
-PERMANENT_CATEGORY_ID = os.getenv("LIVE_CATEGORY_ID", "24")  # 24 = Entertainment
+PERMANENT_CATEGORY_ID = os.getenv("LIVE_CATEGORY_ID", "22")  # 22 = People & Blogs (lifetime permanent)
+PERMANENT_LANGUAGE = os.getenv("LIVE_LANGUAGE", "hi")  # Hindi
+PERMANENT_LOCATION = os.getenv("LIVE_LOCATION", "India")
 PRIVACY_STATUS = os.getenv("LIVE_PRIVACY", "public")
 
 PERMANENT_TAGS = [
@@ -381,10 +383,16 @@ def create_and_bind_broadcast(
     ).execute()
     broadcast_id = broadcast["id"]
 
-    # Set Entertainment category + tags on underlying video resource
+    # Apply ALL permanent metadata settings & verify them before going live:
+    # - Category: People & Blogs (22)
+    # - Language: Hindi (hi)
+    # - Paid promotion: No (hasPaidProductPlacement=False)
+    # - Altered / AI content: No (containsSyntheticMedia=False)
+    # - Location: India
+    # - Recording date: current UTC broadcast date
     try:
         youtube.videos().update(
-            part="snippet",
+            part="snippet,status,recordingDetails,paidProductPlacementDetails",
             body={
                 "id": broadcast_id,
                 "snippet": {
@@ -392,12 +400,60 @@ def create_and_bind_broadcast(
                     "description": safe_desc,
                     "tags": PERMANENT_TAGS,
                     "categoryId": PERMANENT_CATEGORY_ID,
+                    "defaultLanguage": PERMANENT_LANGUAGE,
+                    "defaultAudioLanguage": PERMANENT_LANGUAGE,
+                },
+                "status": {
+                    "privacyStatus": PRIVACY_STATUS,
+                    "selfDeclaredMadeForKids": False,
+                    "containsSyntheticMedia": False,
+                },
+                "recordingDetails": {
+                    "locationDescription": PERMANENT_LOCATION,
+                    "recordingDate": now_iso,
+                },
+                "paidProductPlacementDetails": {
+                    "hasPaidProductPlacement": False,
                 },
             },
         ).execute()
-        print(f"[API] Category {PERMANENT_CATEGORY_ID} (Entertainment) + {len(PERMANENT_TAGS)} tags applied.", flush=True)
+        # Verify applied metadata immediately
+        check = youtube.videos().list(
+            part="snippet,status,recordingDetails,paidProductPlacementDetails",
+            id=broadcast_id,
+        ).execute().get("items", [{}])[0]
+        csn = check.get("snippet", {})
+        cst = check.get("status", {})
+        crd = check.get("recordingDetails", {})
+        cpp = check.get("paidProductPlacementDetails", {})
+        print(
+            f"[API Check] id={broadcast_id} | cat={csn.get('categoryId')} (People&Blogs=22) | "
+            f"lang={csn.get('defaultLanguage')}/{csn.get('defaultAudioLanguage')} | "
+            f"paidPromo={cpp.get('hasPaidProductPlacement')} | "
+            f"aiUse={cst.get('containsSyntheticMedia')} | "
+            f"loc={crd.get('locationDescription')} | "
+            f"recDate={crd.get('recordingDate')} | tags={len(csn.get('tags', []))}",
+            flush=True,
+        )
     except HttpError as exc:
-        print(f"[API] Video metadata update skipped ({exc})", flush=True)
+        print(f"[API] Full metadata update fallback ({exc}); retrying core snippet...", flush=True)
+        try:
+            youtube.videos().update(
+                part="snippet",
+                body={
+                    "id": broadcast_id,
+                    "snippet": {
+                        "title": safe_title,
+                        "description": safe_desc,
+                        "tags": PERMANENT_TAGS,
+                        "categoryId": PERMANENT_CATEGORY_ID,
+                        "defaultLanguage": PERMANENT_LANGUAGE,
+                        "defaultAudioLanguage": PERMANENT_LANGUAGE,
+                    },
+                },
+            ).execute()
+        except HttpError as exc2:
+            print(f"[API] Video metadata update skipped ({exc2})", flush=True)
 
     # Bind to reusable RTMP stream
     youtube.liveBroadcasts().bind(
